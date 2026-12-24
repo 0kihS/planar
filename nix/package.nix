@@ -53,9 +53,7 @@ stdenv.mkDerivation (finalAttrs: {
     json_c
     lcms2
   ];
-
-  # The project deliberately treats warnings as errors. Avoid the unrelated
-  # fortify warning produced by combining Meson's debug -O0 with Nix's default.
+  # Get rid of this so that our strict compile settings don't kill us
   hardeningDisable = [ "fortify" ];
 
   mesonFlags = [
@@ -64,7 +62,6 @@ stdenv.mkDerivation (finalAttrs: {
   ];
 
   postInstall = ''
-    # SceneFX is an implementation detail of Planar, not a public SDK.
     rm -rf "$out/include" "$out/lib/pkgconfig"
   '';
 
