@@ -596,7 +596,6 @@ static void handle_toplevel_map(struct planar_toplevel *toplevel) {
 }
 
 static void handle_toplevel_unmap(struct planar_toplevel *toplevel) {
-    set_surface_activated(toplevel_get_surface(toplevel), false);
     toplevel->mapped = false;
     toplevel_emit_close_event(toplevel);
 

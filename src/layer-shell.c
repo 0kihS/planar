@@ -176,7 +176,6 @@ void server_layer_shell_surface_destroy(struct wl_listener *listener, void *data
     if (layer_surface->output_link.prev) {
         wl_list_remove(&layer_surface->output_link);
     }
-
     free(layer_surface);
 }
 
@@ -187,6 +186,7 @@ void server_layer_shell_surface_commit(struct wl_listener *listener, void *data)
 
     struct wlr_layer_surface_v1 *layer_surface = planar_layer_surface->layer_surface;
 	if (!layer_surface->initialized) {
+        arrange_layers(planar_layer_surface->output);
 		return;
 	}
 

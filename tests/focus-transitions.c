@@ -48,6 +48,7 @@ struct layer {
     uint32_t acknowledged_serial;
     uint32_t width;
     uint32_t height;
+    unsigned configures;
     bool keyboard_focused;
     unsigned keys;
 };
@@ -201,6 +202,7 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *surface,
     struct layer *layer = data;
     layer->width = width;
     layer->height = height;
+    layer->configures++;
     layer->configured = true;
     if (serial != layer->acknowledged_serial) {
         layer->acknowledged_serial = serial;
@@ -744,7 +746,12 @@ static void test_layer(void) {
     }
     expect_focus(second_layer, "second keyboard-interactive layer map");
     expect_key(second_layer, "second keyboard-interactive layer map");
+    unsigned configures_before_unmap = second_layer->configures;
     layer_unmap(layer);
+    roundtrips(2);
+    if (second_layer->configures <= configures_before_unmap) {
+        fail("remaining layer was not rearranged after panel unmap");
+    }
     expect_focus(second_layer, "unfocused layer unmap preserves visible layer focus");
     expect_key(second_layer, "unfocused layer unmap preserves visible layer focus");
     layer_unmap(second_layer);
