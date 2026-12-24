@@ -638,6 +638,24 @@ static void handle_toplevel_commit(struct planar_toplevel *toplevel) {
     scale_toplevel(toplevel);
 }
 
+#if WLR_HAS_XWAYLAND
+static void preserve_xwayland_children(struct planar_toplevel *toplevel) {
+    struct wlr_scene_tree *parent = toplevel->container->node.parent;
+    struct wlr_scene_node *child, *tmp;
+    wl_list_for_each_safe(child, tmp, &toplevel->container->children, link) {
+        if (toplevel->scene_tree && child == &toplevel->scene_tree->node) {
+            continue;
+        }
+        int x, y;
+        wlr_scene_node_coords(child, &x, &y);
+        wlr_scene_node_reparent(child, parent);
+        wlr_scene_node_set_position(child,
+            (x - parent->node.x) / parent->node.scale,
+            (y - parent->node.y) / parent->node.scale);
+    }
+}
+#endif
+
 static void handle_toplevel_destroy(struct planar_toplevel *toplevel) {
     selection_remove(toplevel->server, toplevel);
     group_remove_toplevel_from_any(toplevel->server, toplevel);
@@ -648,6 +666,17 @@ static void handle_toplevel_destroy(struct planar_toplevel *toplevel) {
     }
 
     remove_workspace_toplevel(toplevel);
+
+    if (toplevel->type == PLANAR_TOPLEVEL_XDG) {
+        toplevel->xdg_toplevel->base->data = NULL;
+    }
+#if WLR_HAS_XWAYLAND
+    else {
+        toplevel->xwayland_surface->data = NULL;
+        preserve_xwayland_children(toplevel);
+    }
+#endif
+    wlr_scene_node_destroy(&toplevel->container->node);
 
     remove_listener(&toplevel->map);
     remove_listener(&toplevel->unmap);
