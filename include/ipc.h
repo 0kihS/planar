@@ -7,12 +7,7 @@
 struct planar_server;
 struct json_object;
 
-struct ipc_client {
-    struct wl_list link;
-    int fd;
-    struct wl_event_source *event_source;
-    struct planar_server *server;
-};
+struct ipc_client;
 
 bool ipc_init(struct planar_server *server);
 void ipc_finish(struct planar_server *server);
