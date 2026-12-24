@@ -34,11 +34,13 @@ struct ipc_client {
     size_t output_offset;
     size_t output_capacity;
     bool disconnect;
+    bool input_closed;
+    bool close_after_flush;
 };
 
 static int ipc_client_update_events(struct ipc_client *client, bool readable) {
     uint32_t mask = WL_EVENT_ERROR | WL_EVENT_HANGUP;
-    if (readable) {
+    if (readable && !client->input_closed) {
         mask |= WL_EVENT_READABLE;
     }
     if (client->output_offset < client->output_len) {
@@ -117,6 +119,10 @@ static bool ipc_client_flush(struct ipc_client *client) {
     free(client->output);
     client->output = NULL;
     client->output_capacity = 0;
+    if (client->close_after_flush) {
+        client->disconnect = true;
+        return false;
+    }
     return ipc_client_update_events(client, client->command_handler != NULL) == 0;
 }
 
@@ -176,6 +182,17 @@ static bool ipc_client_read_commands(struct ipc_client *client) {
     } while (len < 0 && errno == EINTR);
 
     if (len == 0) {
+        client->input_closed = true;
+        if (client->input_len == 0) {
+            return false;
+        }
+        client->input[client->input_len] = '\0';
+        client->command_handler(client, client->input, client->callback_data);
+        client->input_len = 0;
+        if (!client->disconnect) {
+            client->close_after_flush = true;
+            ipc_client_flush(client);
+        }
         return false;
     }
     if (len < 0) {
@@ -204,18 +221,32 @@ static bool ipc_client_read_commands(struct ipc_client *client) {
 
 static int ipc_client_handle_event(int fd, uint32_t mask, void *data) {
     struct ipc_client *client = data;
+    bool readable = mask & WL_EVENT_READABLE;
     (void)fd;
 
-    if (mask & (WL_EVENT_ERROR | WL_EVENT_HANGUP)) {
+    if ((mask & WL_EVENT_ERROR) && !client->close_after_flush) {
         return -1;
     }
-    if ((mask & WL_EVENT_WRITABLE) && !ipc_client_flush(client)) {
-        return -1;
+    if (mask & WL_EVENT_WRITABLE) {
+        ipc_client_flush(client);
+        return client->disconnect ? -1 : 0;
     }
-    if ((mask & WL_EVENT_READABLE) && !ipc_client_read_commands(client)) {
-        return -1;
+    if (readable) {
+        bool reading = ipc_client_read_commands(client);
+        if (client->disconnect) {
+            return -1;
+        }
+        if (client->close_after_flush) {
+            bool pending = client->output_offset < client->output_len;
+            return mask & WL_EVENT_HANGUP && pending ? 0 : -1;
+        }
+        return reading ? 0 : -1;
     }
-    return 0;
+    if (mask & WL_EVENT_HANGUP) {
+        bool pending = client->output_offset < client->output_len;
+        return client->close_after_flush && pending && !client->disconnect ? 0 : -1;
+    }
+    return client->disconnect ? -1 : 0;
 }
 
 #endif /* PLANAR_IPC_CLIENT_H */

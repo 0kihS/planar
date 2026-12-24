@@ -33,6 +33,21 @@ static void echo_command(struct ipc_client *client, char *command, void *data) {
     CHECK(ipc_client_queue(client, "\n", 1));
 }
 
+static void large_eof_response(struct ipc_client *client, char *command,
+                               void *data) {
+    struct command_log *log = data;
+    CHECK(log->count == 0);
+    CHECK(strcmp(command, "large") == 0);
+    log->count++;
+    size_t len = 64 * 1024;
+    char *response = malloc(len);
+    CHECK(response);
+    memset(response, 'r', len);
+    bool queued = ipc_client_queue(client, response, len);
+    free(response);
+    CHECK(queued || client->close_after_flush);
+}
+
 static void init_pair(struct ipc_client *client, struct wl_event_loop *loop,
                       int fds[2], ipc_command_func_t handler, void *data) {
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
@@ -119,6 +134,88 @@ static void test_fragmented_and_coalesced_commands(void) {
     CHECK(strcmp(log.commands[6], "six") == 0);
 
     destroy_pair(&client, loop, fds);
+}
+
+static void test_unterminated_final_command_at_eof(void) {
+    struct wl_event_loop *loop = wl_event_loop_create();
+    struct ipc_client client;
+    struct command_log log = {0};
+    int fds[2];
+    CHECK(loop);
+    init_pair(&client, loop, fds, echo_command, &log);
+
+    const char *command = "get border_width";
+    send_all(fds[1], command, strlen(command));
+    CHECK(ipc_client_handle_event(fds[0], WL_EVENT_READABLE, &client) == 0);
+    CHECK(log.count == 0);
+    CHECK(shutdown(fds[1], SHUT_WR) == 0);
+    CHECK(ipc_client_handle_event(fds[0], WL_EVENT_READABLE | WL_EVENT_HANGUP,
+                                  &client) != 0);
+    CHECK(log.count == 1);
+    CHECK(strcmp(log.commands[0], command) == 0);
+    CHECK(client.disconnect);
+    CHECK(client.output == NULL);
+
+    char output[64];
+    receive_exact(fds[1], output, strlen(command) + 1);
+    CHECK(memcmp(output, "get border_width\n", strlen(command) + 1) == 0);
+    CHECK(client.output == NULL);
+    ipc_client_destroy(&client);
+    close(fds[1]);
+
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    memset(&client, 0, sizeof(client));
+    memset(&log, 0, sizeof(log));
+    CHECK(ipc_client_init(&client, fds[0], loop, echo_command, &log, NULL));
+    CHECK(shutdown(fds[1], SHUT_WR) == 0);
+    CHECK(ipc_client_handle_event(fds[0], WL_EVENT_READABLE | WL_EVENT_HANGUP,
+                                  &client) != 0);
+    CHECK(log.count == 0);
+    destroy_pair(&client, loop, fds);
+}
+
+static void test_backpressured_eof_response(void) {
+    struct wl_event_loop *loop = wl_event_loop_create();
+    struct ipc_client client;
+    struct command_log log = {0};
+    int fds[2];
+    CHECK(loop);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    int size = 4096;
+    CHECK(setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) == 0);
+    CHECK(ipc_client_init(&client, fds[0], loop, large_eof_response, &log, NULL));
+
+    send_all(fds[1], "large", 5);
+    CHECK(ipc_client_handle_event(fds[0], WL_EVENT_READABLE, &client) == 0);
+    CHECK(shutdown(fds[1], SHUT_WR) == 0);
+    int result = ipc_client_handle_event(fds[0], WL_EVENT_READABLE, &client);
+    CHECK(result != 0);
+    CHECK(log.count == 1);
+    CHECK(client.close_after_flush);
+
+    size_t received = 0;
+    char buffer[4096];
+    size_t iterations = 0;
+    while (!client.disconnect) {
+        struct pollfd pfd = {.fd = fds[1], .events = POLLIN};
+        CHECK(poll(&pfd, 1, 1000) == 1);
+        ssize_t count = read(fds[1], buffer, sizeof(buffer));
+        CHECK(count > 0);
+        received += count;
+        result = ipc_client_handle_event(fds[0], WL_EVENT_WRITABLE, &client);
+        CHECK(result == 0 || client.disconnect);
+        CHECK(++iterations < 10000);
+    }
+    while (received < 64 * 1024) {
+        ssize_t count = read(fds[1], buffer, sizeof(buffer));
+        CHECK(count > 0);
+        received += count;
+    }
+    CHECK(received == 64 * 1024);
+    CHECK(client.output == NULL);
+    ipc_client_destroy(&client);
+    close(fds[1]);
+    wl_event_loop_destroy(loop);
 }
 
 static void test_command_boundaries(void) {
@@ -249,6 +346,8 @@ static void test_output_overflow_disconnects(void) {
 
 int main(void) {
     test_fragmented_and_coalesced_commands();
+    test_unterminated_final_command_at_eof();
+    test_backpressured_eof_response();
     test_command_boundaries();
     test_partial_writes_and_cleanup();
     test_output_overflow_disconnects();

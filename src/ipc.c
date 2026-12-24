@@ -1090,7 +1090,8 @@ static void handle_ipc_command(struct ipc_client *client, char *cmd,
 static int ipc_client_handler(int fd, uint32_t mask, void *data) {
   struct ipc_client *client = data;
   int result = ipc_client_handle_event(fd, mask, data);
-  if (result != 0 || client->disconnect) {
+  if (client->disconnect ||
+      (result != 0 && !client->close_after_flush)) {
     ipc_client_close(client);
   }
   return 0;

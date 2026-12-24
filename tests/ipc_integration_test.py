@@ -118,6 +118,44 @@ def run_framing(runtime, display):
     print("PASS framing, one-byte writes, coalescing, and 4095/4096 boundaries")
 
 
+def run_legacy_eof_client(runtime, display):
+    path = runtime / f"planar.{display}.sock"
+    with connect(path) as sock:
+        sock.sendall(b"get border_width")
+        sock.settimeout(0.1)
+        try:
+            premature = sock.recv(1)
+        except socket.timeout:
+            premature = None
+        assert premature is None, f"unterminated command executed early: {premature!r}"
+        sock.settimeout(2)
+        sock.shutdown(socket.SHUT_WR)
+        assert json.loads(receive_line(sock)) == {"ok": True, "data": 4}
+        assert sock.recv(1) == b""
+
+    with connect(path) as sock:
+        sock.sendall(b"get border_width")
+        sock.shutdown(socket.SHUT_WR)
+        assert json.loads(receive_line(sock)) == {"ok": True, "data": 4}
+
+    with connect(path) as sock:
+        sock.shutdown(socket.SHUT_WR)
+        assert sock.recv(1) == b""
+
+    prefix = b"rule nodecoration add "
+    with connect(path) as sock:
+        for index in range(100):
+            value = f"eof-large-{index:03d}-".encode() + b"e" * 70
+            assert command(sock, prefix + value)["ok"] is True
+        sock.sendall(b"get nodecoration")
+        sock.shutdown(socket.SHUT_WR)
+        response = receive_line(sock)
+        assert len(response) > COMMAND_MAX
+        assert json.loads(response)["ok"] is True
+        assert sock.recv(1) == b""
+    print("PASS legacy EOF commands, including backpressured large responses; persistent connections still require newlines")
+
+
 def run_large_response_and_cli(runtime, display):
     path = runtime / f"planar.{display}.sock"
     prefix = b"rule nodecoration add "
@@ -285,6 +323,7 @@ def main():
                     assert command_path is not None, "IPC socket was not created"
                     display = command_path.name[len("planar."):-len(".sock")]
                     run_framing(runtime, display)
+                    run_legacy_eof_client(runtime, display)
                     run_large_response_and_cli(runtime, display)
                     run_oversize_response_disconnect(runtime, display)
                     fill_slow_subscriber(runtime, display)
