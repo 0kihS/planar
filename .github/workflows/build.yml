@@ -7,7 +7,7 @@ on:
     branches: [main]
 
 jobs:
-  build:
+  package:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -17,5 +17,7 @@ jobs:
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
-      - name: Build
-        run: nix develop --no-update-lock-file -c bash -lc 'meson setup build && ninja -C build'
+      - name: Build package
+        run: nix build --no-update-lock-file .#packages.x86_64-linux.default
+      - name: Check flake and installed linkage
+        run: nix flake check --no-update-lock-file

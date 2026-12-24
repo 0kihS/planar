@@ -1,13 +1,33 @@
 {
-  description = "Development environment for Planar";
+  description = "Planar infinite-canvas Wayland compositor";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs.self.submodules = true;
 
   outputs = { nixpkgs, ... }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
+      planar = pkgs.callPackage ./nix/package.nix { };
     in {
+      packages.${system} = {
+        default = planar;
+        planar = planar;
+      };
+
+      apps.${system}.default = {
+        type = "app";
+        program = "${planar}/bin/planar";
+        meta = {
+          description = "Run the Planar Wayland compositor";
+        };
+      };
+
+      checks.${system} = {
+        package = planar;
+        installed-linkage = pkgs.callPackage ./nix/checks.nix { inherit planar; };
+      };
+
       devShells.${system}.default = pkgs.mkShell {
         packages = with pkgs; [
           # Build tools
