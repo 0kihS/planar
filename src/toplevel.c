@@ -5,6 +5,7 @@
 #include "ipc.h"
 #include "group.h"
 #include "selection.h"
+#include "layers.h"
 
 #include <json-c/json.h>
 #include <scenefx/types/wlr_scene.h>
@@ -391,7 +392,7 @@ static void set_surface_activated(struct wlr_surface *surface, bool activated) {
 #endif
 }
 
-static void focus_surface(struct planar_server *server, struct wlr_surface *surface) {
+void focus_surface(struct planar_server *server, struct wlr_surface *surface) {
     struct wlr_surface *root_surface = surface ? wlr_surface_get_root_surface(surface) : NULL;
     struct wlr_seat *seat = server->seat;
     struct wlr_surface *prev_surface = seat->keyboard_state.focused_surface;
@@ -412,10 +413,11 @@ static void focus_surface(struct planar_server *server, struct wlr_surface *surf
     set_surface_activated(root_surface, true);
 
     struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(seat);
-    if (keyboard != NULL) {
-        wlr_seat_keyboard_notify_enter(seat, root_surface,
-            keyboard->keycodes, keyboard->num_keycodes, &keyboard->modifiers);
-    }
+    static const struct wlr_keyboard_modifiers no_modifiers = {0};
+    wlr_seat_keyboard_notify_enter(seat, root_surface,
+        keyboard ? keyboard->keycodes : NULL,
+        keyboard ? keyboard->num_keycodes : 0,
+        keyboard ? &keyboard->modifiers : &no_modifiers);
 }
 
 static void begin_interactive(struct planar_toplevel *toplevel,
@@ -594,6 +596,7 @@ static void handle_toplevel_map(struct planar_toplevel *toplevel) {
 }
 
 static void handle_toplevel_unmap(struct planar_toplevel *toplevel) {
+    set_surface_activated(toplevel_get_surface(toplevel), false);
     toplevel->mapped = false;
     toplevel_emit_close_event(toplevel);
 
@@ -612,6 +615,7 @@ static void handle_toplevel_unmap(struct planar_toplevel *toplevel) {
     }
 
     remove_workspace_toplevel(toplevel);
+    restore_visible_focus(toplevel->server);
 }
 
 static void handle_toplevel_commit(struct planar_toplevel *toplevel) {
@@ -1016,6 +1020,12 @@ void scale_toplevel(struct planar_toplevel *toplevel) {
     if (toplevel->decoration) {
         decoration_update_geometry(toplevel->decoration);
     }
+
+    struct planar_server *server = toplevel->server;
+    if (server->seat && toplevel->workspace != server->active_workspace &&
+            toplevel_get_surface(toplevel) == server->seat->keyboard_state.focused_surface) {
+        restore_visible_focus(server);
+    }
 }
 
 void server_new_xdg_toplevel(struct wl_listener *listener, void *data) {
@@ -1109,6 +1119,9 @@ void focus_toplevel(struct planar_toplevel *toplevel, struct wlr_surface *surfac
     }
 
     struct planar_server *server = toplevel->server;
+    if (!toplevel->mapped || toplevel->workspace != server->active_workspace) {
+        return;
+    }
     struct wlr_surface *root_surface = surface ? wlr_surface_get_root_surface(surface) : toplevel_get_surface(toplevel);
     if (!root_surface) {
         return;
@@ -1146,6 +1159,51 @@ void focus_toplevel(struct planar_toplevel *toplevel, struct wlr_surface *surfac
     json_object_object_add(event, "app_id",
         json_object_new_string(toplevel_get_app_id(toplevel) ? toplevel_get_app_id(toplevel) : ""));
     ipc_broadcast_json_event(server, "window_focus", event);
+}
+
+void restore_visible_focus(struct planar_server *server) {
+    if (!server->seat) {
+        return;
+    }
+
+    struct wlr_surface *focused = server->seat->keyboard_state.focused_surface;
+    struct planar_toplevel *focused_toplevel = find_toplevel_by_surface(server, focused);
+    if (focused_toplevel && focused_toplevel->mapped &&
+            focused_toplevel->workspace == server->active_workspace) {
+        return;
+    }
+    struct planar_layer_surface *fallback_layer = NULL;
+    struct planar_output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        struct planar_layer_surface *layer_surface;
+        wl_list_for_each(layer_surface, &output->layer_views, output_link) {
+            struct wlr_surface *surface = layer_surface->layer_surface->surface;
+            if (!layer_surface->mapped ||
+                    !layer_surface->layer_surface->current.keyboard_interactive || !surface) {
+                continue;
+            }
+            if (!fallback_layer) {
+                fallback_layer = layer_surface;
+            }
+            if (focused == wlr_surface_get_root_surface(surface)) {
+                return;
+            }
+        }
+    }
+
+    focus_surface(server, NULL);
+    if (fallback_layer) {
+        focus_layer_surface(fallback_layer, fallback_layer->layer_surface->surface);
+        return;
+    }
+
+    struct planar_toplevel *toplevel;
+    wl_list_for_each(toplevel, &server->active_workspace->toplevels, link) {
+        if (toplevel->mapped) {
+            focus_toplevel(toplevel, toplevel_get_surface(toplevel));
+            return;
+        }
+    }
 }
 
 void kill_active_toplevel(struct planar_server *server) {

@@ -66,8 +66,8 @@ bool switch_to_workspace(struct planar_server *server, int index) {
     server->active_workspace = new_workspace;
     wlr_scene_node_set_enabled(&server->active_workspace->scene_tree->node, true);
 
+    restore_visible_focus(server);
     if (server->seat) {
-        wlr_seat_keyboard_notify_clear_focus(server->seat);
         wlr_seat_pointer_clear_focus(server->seat);
     }
 

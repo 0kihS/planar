@@ -9,6 +9,7 @@
 #include "layers.h"
 #include "output.h"
 #include "popup.h"
+#include "toplevel.h"
 
 static struct wlr_scene_tree *planar_layer_get_scene(struct planar_output *output, enum zwlr_layer_shell_v1_layer type);
 
@@ -37,6 +38,7 @@ void arrange_layers(struct planar_output *output) {
         wl_list_for_each(planar_layer_surface, &output->layer_views, output_link) {
             struct wlr_layer_surface_v1 *layer_surface = planar_layer_surface->layer_surface;
             if (!layer_surface || !layer_surface->initialized ||
+                (planar_layer_surface->mapped && !layer_surface->surface->mapped) ||
                 layer_surface->current.layer != (uint32_t)i) {
                 continue;  // Skip if data is NULL
             }
@@ -160,7 +162,7 @@ void server_layer_shell_surface_unmap(struct wl_listener *listener, void *data) 
     struct planar_layer_surface *layer_surface = wl_container_of(listener, layer_surface, surface_unmap);
 
     layer_surface->mapped = false;
-    arrange_layers(layer_surface->output);
+    restore_visible_focus(layer_surface->server);
 }
 
 void server_layer_shell_surface_destroy(struct wl_listener *listener, void *data) {
@@ -264,12 +266,9 @@ void focus_layer_surface(struct planar_layer_surface *layer_surface, struct wlr_
     if(!layer_surface) {
         return;
     }
-    struct wlr_seat *seat = layer_surface->server->seat;
     struct wlr_surface *root_surface = surface ? wlr_surface_get_root_surface(surface) : NULL;
-    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(seat);
-    if (keyboard && root_surface) {
-        wlr_seat_keyboard_notify_enter(seat, root_surface, keyboard->keycodes,
-                                       keyboard->num_keycodes, &keyboard->modifiers);
+    if (root_surface) {
+        focus_surface(layer_surface->server, root_surface);
     }
 }
 

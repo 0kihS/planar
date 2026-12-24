@@ -64,6 +64,8 @@ void server_new_xdg_toplevel(struct wl_listener *listener, void *data);
 void server_new_xwayland_surface(struct wl_listener *listener, void *data);
 #endif
 void focus_toplevel(struct planar_toplevel *toplevel, struct wlr_surface *surface);
+void focus_surface(struct planar_server *server, struct wlr_surface *surface);
+void restore_visible_focus(struct planar_server *server);
 void kill_active_toplevel(struct planar_server *server);
 void scale_toplevel(struct planar_toplevel *toplevel);
 void move_toplevel(struct planar_toplevel *toplevel, double x, double y);
