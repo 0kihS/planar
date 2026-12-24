@@ -14,10 +14,11 @@ nix build
 ./result/bin/planarctl --help
 ```
 
-Run directly from the flake with `nix run`. The package includes the pinned
-SceneFX subproject and wraps both programs with EGL, GBM, and DRI paths from
-the same locked nixpkgs graphics closure, so host `/run/opengl-driver`
-selections and inherited loader paths are not mixed into the process.
+Run directly from the flake with `nix run`. The package installs conventional,
+unwrapped binaries and includes the pinned SceneFX subproject. Nix supplies the
+runtime library RUNPATH, including SceneFX; graphics driver selection remains
+with the host NixOS `hardware.graphics` configuration rather than being overridden
+by the package.
 
 Planar is a Wayland compositor, not an application that runs inside an
 existing Wayland session. Start it from a Linux virtual terminal or a dedicated
@@ -36,5 +37,11 @@ nix develop
 meson setup build
 ninja -C build
 ```
+
+A development-shell binary can encounter host/Nix graphics-library mismatches.
+That is a dev-shell environment issue, not something the default package hides
+with forced Mesa paths. When diagnosing it, select one coherent graphics stack
+explicitly; do not mix `/run/opengl-driver` with libraries from another glibc
+closure. The package itself leaves normal NixOS graphics integration intact.
 
 `nix flake check` builds the package and checks the installed SceneFX linkage.
