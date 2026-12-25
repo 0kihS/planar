@@ -8,6 +8,7 @@
 #include "cursor.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <json-c/json.h>
 #include <math.h>
 #include <stdio.h>
@@ -21,37 +22,89 @@
 #include <wlr/util/log.h>
 #include <xkbcommon/xkbcommon.h>
 
-#define IPC_BUFFER_SIZE 4096
-
-static bool write_all(int fd, const char *buf, size_t len) {
-  while (len > 0) {
-    ssize_t written = write(fd, buf, len);
-    if (written < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return false;
-    }
-    if (written == 0) {
-      return false;
-    }
-    buf += written;
-    len -= written;
-  }
-  return true;
-}
-
 static void ipc_client_destroy(struct ipc_client *client) {
   wl_list_remove(&client->link);
   wl_event_source_remove(client->event_source);
   close(client->fd);
+  free(client->output);
   free(client);
 }
 
-static void send_json_response(int fd, bool ok, json_object *data,
-                               const char *error) {
+static void ipc_client_update_events(struct ipc_client *client) {
+  uint32_t mask = WL_EVENT_ERROR | WL_EVENT_HANGUP;
+  if (!client->event_subscriber && !client->close_after_flush) {
+    mask |= WL_EVENT_READABLE;
+  }
+  if (client->output_len > 0) {
+    mask |= WL_EVENT_WRITABLE;
+  }
+  wl_event_source_fd_update(client->event_source, mask);
+}
+
+static bool ipc_client_flush(struct ipc_client *client) {
+  while (client->output_len > 0) {
+    size_t contiguous = IPC_OUTPUT_MAX - client->output_pos;
+    if (contiguous > client->output_len) {
+      contiguous = client->output_len;
+    }
+    ssize_t len = send(client->fd, client->output + client->output_pos,
+                       contiguous, MSG_NOSIGNAL);
+    if (len > 0) {
+      client->output_pos = (client->output_pos + len) % IPC_OUTPUT_MAX;
+      client->output_len -= len;
+    } else if (len < 0 && errno == EINTR) {
+      continue;
+    } else if (len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      ipc_client_update_events(client);
+      return true;
+    } else {
+      return false;
+    }
+  }
+  client->output_pos = 0;
+  if (client->close_after_flush) {
+    return false;
+  }
+  ipc_client_update_events(client);
+  return true;
+}
+
+static bool ipc_client_send(struct ipc_client *client, const char *buf,
+                            size_t len) {
+  if (!client->output) {
+    client->output = malloc(IPC_OUTPUT_MAX);
+    if (!client->output) {
+      client->disconnect = true;
+      return false;
+    }
+  }
+  if (len > IPC_OUTPUT_MAX - client->output_len) {
+    client->disconnect = true;
+    return false;
+  }
+  size_t end = (client->output_pos + client->output_len) % IPC_OUTPUT_MAX;
+  size_t first = IPC_OUTPUT_MAX - end;
+  if (first > len) {
+    first = len;
+  }
+  memcpy(client->output + end, buf, first);
+  memcpy(client->output, buf + first, len - first);
+  client->output_len += len;
+  if (!ipc_client_flush(client)) {
+    client->disconnect = true;
+    return false;
+  }
+  return true;
+}
+
+static void send_json_response(struct ipc_client *client, bool ok,
+                               json_object *data, const char *error) {
   json_object *response = json_object_new_object();
   if (!response) {
+    if (ok) {
+      json_object_put(data);
+    }
+    client->disconnect = true;
     return;
   }
 
@@ -67,26 +120,25 @@ static void send_json_response(int fd, bool ok, json_object *data,
 
   const char *json = json_object_to_json_string_ext(response,
       JSON_C_TO_STRING_PLAIN);
-  write_all(fd, json, strlen(json));
-  write_all(fd, "\n", 1);
-
+  ipc_client_send(client, json, strlen(json));
+  ipc_client_send(client, "\n", 1);
   json_object_put(response);
 }
 
-static void send_ok(int fd) {
-  send_json_response(fd, true, NULL, NULL);
+static void send_ok(struct ipc_client *client) {
+  send_json_response(client, true, NULL, NULL);
 }
 
-static void send_error(int fd, const char *error) {
-  send_json_response(fd, false, NULL, error);
+static void send_error(struct ipc_client *client, const char *error) {
+  send_json_response(client, false, NULL, error);
 }
 
-static void send_json_data(int fd, json_object *data) {
+static void send_json_data(struct ipc_client *client, json_object *data) {
   if (!data) {
-    send_error(fd, "out of memory");
+    send_error(client, "out of memory");
     return;
   }
-  send_json_response(fd, true, data, NULL);
+  send_json_response(client, true, data, NULL);
 }
 
 static json_object *json_string_or_empty(const char *value) {
@@ -194,10 +246,10 @@ static json_object *json_string_array(char **values, size_t count) {
   return array;
 }
 
-static void handle_get_workspaces(struct planar_server *server, int client_fd) {
+static void handle_get_workspaces(struct planar_server *server, struct ipc_client *client) {
   json_object *workspaces = json_object_new_array();
   if (!workspaces) {
-    send_error(client_fd, "out of memory");
+    send_error(client, "out of memory");
     return;
   }
 
@@ -209,7 +261,7 @@ static void handle_get_workspaces(struct planar_server *server, int client_fd) {
       json_object_put(workspace);
       json_object_put(offset);
       json_object_put(workspaces);
-      send_error(client_fd, "out of memory");
+      send_error(client, "out of memory");
       return;
     }
 
@@ -223,13 +275,13 @@ static void handle_get_workspaces(struct planar_server *server, int client_fd) {
     json_object_array_add(workspaces, workspace);
   }
 
-  send_json_data(client_fd, workspaces);
+  send_json_data(client, workspaces);
 }
 
-static void handle_get_windows(struct planar_server *server, int client_fd) {
+static void handle_get_windows(struct planar_server *server, struct ipc_client *client) {
   json_object *windows = json_object_new_array();
   if (!windows) {
-    send_error(client_fd, "out of memory");
+    send_error(client, "out of memory");
     return;
   }
 
@@ -242,41 +294,41 @@ static void handle_get_windows(struct planar_server *server, int client_fd) {
       json_object *window = json_toplevel(server, toplevel, true, true);
       if (!window) {
         json_object_put(windows);
-        send_error(client_fd, "out of memory");
+        send_error(client, "out of memory");
         return;
       }
       json_object_array_add(windows, window);
     }
   }
 
-  send_json_data(client_fd, windows);
+  send_json_data(client, windows);
 }
 
-static void handle_get_window(struct planar_server *server, int client_fd, const char *window_id) {
+static void handle_get_window(struct planar_server *server, struct ipc_client *client, const char *window_id) {
   struct planar_toplevel *toplevel = find_toplevel_by_id(server, window_id);
   if (!toplevel) {
-    send_error(client_fd, "window not found");
+    send_error(client, "window not found");
     return;
   }
 
-  send_json_data(client_fd, json_toplevel(server, toplevel, true, true));
+  send_json_data(client, json_toplevel(server, toplevel, true, true));
 }
 
-static void handle_get_focused(struct planar_server *server, int client_fd) {
+static void handle_get_focused(struct planar_server *server, struct ipc_client *client) {
   struct planar_toplevel *toplevel =
       find_toplevel_by_surface(server, server->seat->keyboard_state.focused_surface);
   if (!toplevel) {
-    send_json_data(client_fd, json_object_new_null());
+    send_json_data(client, json_object_new_null());
     return;
   }
 
-  send_json_data(client_fd, json_toplevel(server, toplevel, false, false));
+  send_json_data(client, json_toplevel(server, toplevel, false, false));
 }
 
-static void handle_get_groups(struct planar_server *server, int client_fd) {
+static void handle_get_groups(struct planar_server *server, struct ipc_client *client) {
   json_object *groups = json_object_new_array();
   if (!groups) {
-    send_error(client_fd, "out of memory");
+    send_error(client, "out of memory");
     return;
   }
 
@@ -285,29 +337,29 @@ static void handle_get_groups(struct planar_server *server, int client_fd) {
     json_object *group_json = json_group(group);
     if (!group_json) {
       json_object_put(groups);
-      send_error(client_fd, "out of memory");
+      send_error(client, "out of memory");
       return;
     }
     json_object_array_add(groups, group_json);
   }
 
-  send_json_data(client_fd, groups);
+  send_json_data(client, groups);
 }
 
-static void handle_get_group(struct planar_server *server, int client_fd, const char *group_id) {
+static void handle_get_group(struct planar_server *server, struct ipc_client *client, const char *group_id) {
   struct planar_group *group = find_group_by_id(server, group_id);
   if (!group) {
-    send_error(client_fd, "group not found");
+    send_error(client, "group not found");
     return;
   }
 
-  send_json_data(client_fd, json_group(group));
+  send_json_data(client, json_group(group));
 }
 
-static void handle_get_selection(struct planar_server *server, int client_fd) {
+static void handle_get_selection(struct planar_server *server, struct ipc_client *client) {
   json_object *selection = json_object_new_array();
   if (!selection) {
-    send_error(client_fd, "out of memory");
+    send_error(client, "out of memory");
     return;
   }
 
@@ -319,78 +371,78 @@ static void handle_get_selection(struct planar_server *server, int client_fd) {
     }
   }
 
-  send_json_data(client_fd, selection);
+  send_json_data(client, selection);
 }
 
-static void handle_get_command(struct planar_server *server, int client_fd,
+static void handle_get_command(struct planar_server *server, struct ipc_client *client,
                                const char *args) {
   char setting[64];
   if (sscanf(args, "%63s", setting) != 1) {
-    send_error(client_fd, "missing setting name");
+    send_error(client, "missing setting name");
     return;
   }
 
   if (strcmp(setting, "border_width") == 0) {
-    send_json_data(client_fd, json_object_new_int(server->settings.border_width));
+    send_json_data(client, json_object_new_int(server->settings.border_width));
   } else if (strcmp(setting, "border_color") == 0) {
     json_object *color = json_object_new_array();
     if (!color) {
-      send_error(client_fd, "out of memory");
+      send_error(client, "out of memory");
       return;
     }
     for (size_t i = 0; i < 4; i++) {
       json_object_array_add(color,
           json_object_new_double(server->settings.border_color[i]));
     }
-    send_json_data(client_fd, color);
+    send_json_data(client, color);
   } else if (strcmp(setting, "zoom_min") == 0) {
-    send_json_data(client_fd, json_object_new_double(server->settings.zoom_min));
+    send_json_data(client, json_object_new_double(server->settings.zoom_min));
   } else if (strcmp(setting, "zoom_max") == 0) {
-    send_json_data(client_fd, json_object_new_double(server->settings.zoom_max));
+    send_json_data(client, json_object_new_double(server->settings.zoom_max));
   } else if (strcmp(setting, "zoom_step") == 0) {
-    send_json_data(client_fd, json_object_new_double(server->settings.zoom_step));
+    send_json_data(client, json_object_new_double(server->settings.zoom_step));
   } else if (strcmp(setting, "cursor_size") == 0) {
-    send_json_data(client_fd, json_object_new_int(server->settings.cursor_size));
+    send_json_data(client, json_object_new_int(server->settings.cursor_size));
   } else if (strcmp(setting, "snap_enabled") == 0) {
-    send_json_data(client_fd, json_object_new_boolean(server->settings.snap_enabled));
+    send_json_data(client, json_object_new_boolean(server->settings.snap_enabled));
   } else if (strcmp(setting, "snap_threshold") == 0) {
-    send_json_data(client_fd, json_object_new_int(server->settings.snap_threshold));
+    send_json_data(client, json_object_new_int(server->settings.snap_threshold));
   } else if (strcmp(setting, "workspaces") == 0) {
-    handle_get_workspaces(server, client_fd);
+    handle_get_workspaces(server, client);
   } else if (strcmp(setting, "focused") == 0) {
-    handle_get_focused(server, client_fd);
+    handle_get_focused(server, client);
   } else if (strcmp(setting, "windows") == 0) {
-    handle_get_windows(server, client_fd);
+    handle_get_windows(server, client);
   } else if (strncmp(setting, "window", 6) == 0) {
     const char *window_id = args + 7;
     while (*window_id == ' ') window_id++;
     if (*window_id) {
-      handle_get_window(server, client_fd, window_id);
+      handle_get_window(server, client, window_id);
     } else {
-      send_error(client_fd, "missing window id");
+      send_error(client, "missing window id");
     }
   } else if (strcmp(setting, "groups") == 0) {
-    handle_get_groups(server, client_fd);
+    handle_get_groups(server, client);
   } else if (strncmp(setting, "group", 5) == 0) {
     const char *group_id = args + 6;
     while (*group_id == ' ') group_id++;
     if (*group_id) {
-      handle_get_group(server, client_fd, group_id);
+      handle_get_group(server, client, group_id);
     } else {
-      send_error(client_fd, "missing group id");
+      send_error(client, "missing group id");
     }
   } else if (strcmp(setting, "selection") == 0) {
-    handle_get_selection(server, client_fd);
+    handle_get_selection(server, client);
   } else if (strcmp(setting, "nodecoration") == 0) {
-    send_json_data(client_fd, json_string_array(
+    send_json_data(client, json_string_array(
         server->window_rules.nodecoration,
         server->window_rules.nodecoration_count));
   } else if (strcmp(setting, "ontop") == 0) {
-    send_json_data(client_fd, json_string_array(
+    send_json_data(client, json_string_array(
         server->window_rules.ontop,
         server->window_rules.ontop_count));
   } else {
-    send_error(client_fd, "unknown setting");
+    send_error(client, "unknown setting");
   }
 }
 
@@ -1065,128 +1117,151 @@ bool ipc_dispatch_command(struct planar_server *server, const char *cmd) {
   return false;
 }
 
-static void handle_command(struct planar_server *server, int client_fd,
+static void handle_command(struct planar_server *server, struct ipc_client *client,
                            char *cmd) {
   while (*cmd == ' ' || *cmd == '\t')
     cmd++;
-  char *end = cmd + strlen(cmd) - 1;
-  while (end > cmd &&
-         (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r')) {
-    *end-- = '\0';
+  size_t len = strlen(cmd);
+  while (len > 0 && (cmd[len - 1] == ' ' || cmd[len - 1] == '\t' ||
+         cmd[len - 1] == '\r')) {
+    cmd[--len] = '\0';
   }
 
   if (strlen(cmd) == 0) {
-    send_error(client_fd, "empty command");
+    send_error(client, "empty command");
     return;
   }
 
   wlr_log(WLR_DEBUG, "IPC command: %s", cmd);
 
   if (strncmp(cmd, "get ", 4) == 0) {
-    handle_get_command(server, client_fd, cmd + 4);
+    handle_get_command(server, client, cmd + 4);
     return;
   }
 
   if (ipc_dispatch_command(server, cmd)) {
-    send_ok(client_fd);
+    send_ok(client);
   } else {
-    send_error(client_fd, "unknown or invalid command");
+    send_error(client, "unknown or invalid command");
   }
 }
 
 static int ipc_client_handler(int fd, uint32_t mask, void *data) {
   struct ipc_client *client = data;
+  bool close = client->disconnect || mask & (WL_EVENT_ERROR | WL_EVENT_HANGUP);
 
-  if (mask & WL_EVENT_ERROR || mask & WL_EVENT_HANGUP) {
-    ipc_client_destroy(client);
-    return 0;
+  if (!close && (mask & WL_EVENT_WRITABLE)) {
+    close = !ipc_client_flush(client);
   }
+  if (!close && (mask & WL_EVENT_READABLE) && !client->event_subscriber) {
+    char buf[IPC_COMMAND_MAX + 1];
+    ssize_t len;
+    do {
+      len = read(fd, buf, sizeof(buf));
+    } while (len < 0 && errno == EINTR);
 
-  if (mask & WL_EVENT_READABLE) {
-    char buf[IPC_BUFFER_SIZE];
-    ssize_t len = read(fd, buf, sizeof(buf) - 1);
-    if (len <= 0) {
-      ipc_client_destroy(client);
-      return 0;
+    if (len > 0) {
+      for (ssize_t i = 0; i < len; i++) {
+        if (buf[i] == '\n') {
+          client->input[client->input_len] = '\0';
+          handle_command(client->server, client, client->input);
+          client->input_len = 0;
+          if (client->disconnect) {
+            close = true;
+            break;
+          }
+        } else if (client->input_len < IPC_COMMAND_MAX) {
+          client->input[client->input_len++] = buf[i];
+        } else {
+          close = true;
+          break;
+        }
+      }
+    } else if (len == 0) {
+      if (client->input_len > 0) {
+        client->input[client->input_len] = '\0';
+        handle_command(client->server, client, client->input);
+        client->input_len = 0;
+        client->close_after_flush = true;
+        ipc_client_flush(client);
+        close = client->disconnect;
+      } else {
+        close = true;
+      }
+    } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+      close = true;
     }
-    buf[len] = '\0';
-    handle_command(client->server, fd, buf);
   }
-
+  if (close) {
+    if (client->event_subscriber) {
+      wlr_log(WLR_DEBUG, "Event client disconnected");
+    }
+    ipc_client_destroy(client);
+  }
   return 0;
 }
 
-static int ipc_event_client_handler(int fd, uint32_t mask, void *data) {
-  struct ipc_client *client = data;
-  (void)fd;
-
-  if (mask & WL_EVENT_ERROR || mask & WL_EVENT_HANGUP) {
-    wlr_log(WLR_DEBUG, "Event client disconnected");
-    ipc_client_destroy(client);
-    return 0;
+static void ipc_socket_accept(int fd, struct planar_server *server,
+                              bool event_subscriber) {
+  int client_fd = accept(fd, NULL, NULL);
+  if (client_fd < 0) {
+    wlr_log(WLR_ERROR, "Failed to accept IPC connection: %s", strerror(errno));
+    return;
+  }
+  int flags = fcntl(client_fd, F_GETFL, 0);
+  struct ipc_client *client = calloc(1, sizeof(*client));
+  if (flags < 0 || fcntl(client_fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
+      !client) {
+    close(client_fd);
+    free(client);
+    return;
   }
 
-  return 0;
+  client->fd = client_fd;
+  client->server = server;
+  client->event_subscriber = event_subscriber;
+  struct wl_event_loop *loop = wl_display_get_event_loop(server->wl_display);
+  uint32_t mask = WL_EVENT_ERROR | WL_EVENT_HANGUP;
+  if (!event_subscriber) {
+    mask |= WL_EVENT_READABLE;
+  }
+  client->event_source = wl_event_loop_add_fd(loop, client_fd, mask,
+                                               ipc_client_handler, client);
+  if (!client->event_source) {
+    close(client_fd);
+    free(client);
+    return;
+  }
+
+  struct wl_list *list = event_subscriber ? &server->ipc_event_clients :
+                                            &server->ipc_clients;
+  wl_list_insert(list, &client->link);
+  if (event_subscriber) {
+    wlr_log(WLR_DEBUG, "New event subscriber connected");
+  }
 }
 
 static int ipc_socket_handler(int fd, uint32_t mask, void *data) {
   struct planar_server *server = data;
-
-  if (mask & WL_EVENT_ERROR || mask & WL_EVENT_HANGUP) {
+  if (mask & (WL_EVENT_ERROR | WL_EVENT_HANGUP)) {
     wlr_log(WLR_ERROR, "IPC socket error");
     return 0;
   }
-
   if (mask & WL_EVENT_READABLE) {
-    int client_fd = accept(fd, NULL, NULL);
-    if (client_fd < 0) {
-      wlr_log(WLR_ERROR, "Failed to accept IPC connection: %s",
-              strerror(errno));
-      return 0;
-    }
-
-    struct ipc_client *client = calloc(1, sizeof(*client));
-    client->fd = client_fd;
-    client->server = server;
-
-    struct wl_event_loop *loop = wl_display_get_event_loop(server->wl_display);
-    client->event_source = wl_event_loop_add_fd(
-        loop, client_fd, WL_EVENT_READABLE, ipc_client_handler, client);
-
-    wl_list_insert(&server->ipc_clients, &client->link);
+    ipc_socket_accept(fd, server, false);
   }
-
   return 0;
 }
 
 static int ipc_event_socket_handler(int fd, uint32_t mask, void *data) {
   struct planar_server *server = data;
-
-  if (mask & WL_EVENT_ERROR || mask & WL_EVENT_HANGUP) {
+  if (mask & (WL_EVENT_ERROR | WL_EVENT_HANGUP)) {
     wlr_log(WLR_ERROR, "IPC event socket error");
     return 0;
   }
-
   if (mask & WL_EVENT_READABLE) {
-    int client_fd = accept(fd, NULL, NULL);
-    if (client_fd < 0) {
-      wlr_log(WLR_ERROR, "Failed to accept IPC event connection: %s",
-              strerror(errno));
-      return 0;
-    }
-
-    struct ipc_client *client = calloc(1, sizeof(*client));
-    client->fd = client_fd;
-    client->server = server;
-
-    struct wl_event_loop *loop = wl_display_get_event_loop(server->wl_display);
-    client->event_source = wl_event_loop_add_fd(
-        loop, client_fd, 0, ipc_event_client_handler, client);
-
-    wl_list_insert(&server->ipc_event_clients, &client->link);
-    wlr_log(WLR_DEBUG, "New event subscriber connected");
+    ipc_socket_accept(fd, server, true);
   }
-
   return 0;
 }
 
@@ -1318,8 +1393,9 @@ void ipc_broadcast_event(struct planar_server *server, const char *event_type,
 
   struct ipc_client *client, *tmp;
   wl_list_for_each_safe(client, tmp, &server->ipc_event_clients, link) {
-    if (!write_all(client->fd, buf, len)) {
+    if (!ipc_client_send(client, buf, len) || client->disconnect) {
       wlr_log(WLR_DEBUG, "Event client disconnected");
+      ipc_client_destroy(client);
     }
   }
 
