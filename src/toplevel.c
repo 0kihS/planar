@@ -649,6 +649,29 @@ static void handle_toplevel_destroy(struct planar_toplevel *toplevel) {
 
     remove_workspace_toplevel(toplevel);
 
+#if WLR_HAS_XWAYLAND
+    if (toplevel->type == PLANAR_TOPLEVEL_XWAYLAND) {
+        struct wlr_scene_node *child, *next;
+        struct wlr_scene_tree *workspace = toplevel->container->node.parent;
+        wl_list_for_each_safe(child, next, &toplevel->container->children, link) {
+            if (child == &toplevel->scene_tree->node) {
+                continue;
+            }
+            int x, y;
+            wlr_scene_node_coords(child, &x, &y);
+            wlr_scene_node_reparent(child, workspace);
+            wlr_scene_node_set_position(child,
+                (x - workspace->node.x) / workspace->node.scale,
+                (y - workspace->node.y) / workspace->node.scale);
+        }
+        toplevel->xwayland_surface->data = NULL;
+    } else
+#endif
+    {
+        toplevel->xdg_toplevel->base->data = NULL;
+    }
+    wlr_scene_node_destroy(&toplevel->container->node);
+
     remove_listener(&toplevel->map);
     remove_listener(&toplevel->unmap);
     remove_listener(&toplevel->commit);
