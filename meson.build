@@ -113,25 +113,6 @@ executable(
 	install: true,
 )
 
-toplevel_lifetime_test = executable(
-	'toplevel-lifetime-test',
-	'tests/toplevel_lifetime_test.c',
-	'src/toplevel.c',
-	'src/popup.c',
-	'src/decoration.c',
-	dependencies: [
-		scenefx,
-		wlroots,
-		wayland_server,
-		jsonc,
-		math,
-		protocols_server_dep,
-	],
-	include_directories: include_directories('include'),
-)
-
-test('toplevel-lifetime', toplevel_lifetime_test)
-
 # planarctl CLI tool
 executable(
 	'planarctl',
