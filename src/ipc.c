@@ -1,5 +1,4 @@
 #include "ipc.h"
-#include "ipc_client.h"
 #include "server.h"
 #include "toplevel.h"
 #include "workspaces.h"
@@ -9,6 +8,7 @@
 #include "cursor.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <json-c/json.h>
 #include <math.h>
 #include <stdio.h>
@@ -22,10 +22,79 @@
 #include <wlr/util/log.h>
 #include <xkbcommon/xkbcommon.h>
 
-static void ipc_client_close(struct ipc_client *client) {
+static void ipc_client_destroy(struct ipc_client *client) {
   wl_list_remove(&client->link);
-  ipc_client_destroy(client);
+  wl_event_source_remove(client->event_source);
+  close(client->fd);
+  free(client->output);
   free(client);
+}
+
+static void ipc_client_update_events(struct ipc_client *client) {
+  uint32_t mask = WL_EVENT_ERROR | WL_EVENT_HANGUP;
+  if (!client->event_subscriber && !client->close_after_flush) {
+    mask |= WL_EVENT_READABLE;
+  }
+  if (client->output_len > 0) {
+    mask |= WL_EVENT_WRITABLE;
+  }
+  wl_event_source_fd_update(client->event_source, mask);
+}
+
+static bool ipc_client_flush(struct ipc_client *client) {
+  while (client->output_len > 0) {
+    size_t contiguous = IPC_OUTPUT_MAX - client->output_pos;
+    if (contiguous > client->output_len) {
+      contiguous = client->output_len;
+    }
+    ssize_t len = send(client->fd, client->output + client->output_pos,
+                       contiguous, MSG_NOSIGNAL);
+    if (len > 0) {
+      client->output_pos = (client->output_pos + len) % IPC_OUTPUT_MAX;
+      client->output_len -= len;
+    } else if (len < 0 && errno == EINTR) {
+      continue;
+    } else if (len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      ipc_client_update_events(client);
+      return true;
+    } else {
+      return false;
+    }
+  }
+  client->output_pos = 0;
+  if (client->close_after_flush) {
+    return false;
+  }
+  ipc_client_update_events(client);
+  return true;
+}
+
+static bool ipc_client_send(struct ipc_client *client, const char *buf,
+                            size_t len) {
+  if (!client->output) {
+    client->output = malloc(IPC_OUTPUT_MAX);
+    if (!client->output) {
+      client->disconnect = true;
+      return false;
+    }
+  }
+  if (len > IPC_OUTPUT_MAX - client->output_len) {
+    client->disconnect = true;
+    return false;
+  }
+  size_t end = (client->output_pos + client->output_len) % IPC_OUTPUT_MAX;
+  size_t first = IPC_OUTPUT_MAX - end;
+  if (first > len) {
+    first = len;
+  }
+  memcpy(client->output + end, buf, first);
+  memcpy(client->output, buf + first, len - first);
+  client->output_len += len;
+  if (!ipc_client_flush(client)) {
+    client->disconnect = true;
+    return false;
+  }
+  return true;
 }
 
 static void send_json_response(struct ipc_client *client, bool ok,
@@ -51,11 +120,8 @@ static void send_json_response(struct ipc_client *client, bool ok,
 
   const char *json = json_object_to_json_string_ext(response,
       JSON_C_TO_STRING_PLAIN);
-  size_t len = strlen(json);
-  if (!ipc_client_queue(client, json, len) ||
-      !ipc_client_queue(client, "\n", 1)) {
-    client->disconnect = true;
-  }
+  ipc_client_send(client, json, strlen(json));
+  ipc_client_send(client, "\n", 1);
   json_object_put(response);
 }
 
@@ -1056,9 +1122,8 @@ static void handle_command(struct planar_server *server, struct ipc_client *clie
   while (*cmd == ' ' || *cmd == '\t')
     cmd++;
   size_t len = strlen(cmd);
-  while (len > 0 &&
-         (cmd[len - 1] == ' ' || cmd[len - 1] == '\t' ||
-          cmd[len - 1] == '\n' || cmd[len - 1] == '\r')) {
+  while (len > 0 && (cmd[len - 1] == ' ' || cmd[len - 1] == '\t' ||
+         cmd[len - 1] == '\r')) {
     cmd[--len] = '\0';
   }
 
@@ -1081,103 +1146,122 @@ static void handle_command(struct planar_server *server, struct ipc_client *clie
   }
 }
 
-static void handle_ipc_command(struct ipc_client *client, char *cmd,
-                               void *data) {
-  (void)data;
-  handle_command(client->server, client, cmd);
-}
-
 static int ipc_client_handler(int fd, uint32_t mask, void *data) {
   struct ipc_client *client = data;
-  int result = ipc_client_handle_event(fd, mask, data);
-  if (client->disconnect ||
-      (result != 0 && !client->close_after_flush)) {
-    ipc_client_close(client);
+  bool close = client->disconnect || mask & (WL_EVENT_ERROR | WL_EVENT_HANGUP);
+
+  if (!close && (mask & WL_EVENT_WRITABLE)) {
+    close = !ipc_client_flush(client);
+  }
+  if (!close && (mask & WL_EVENT_READABLE) && !client->event_subscriber) {
+    char buf[IPC_COMMAND_MAX + 1];
+    ssize_t len;
+    do {
+      len = read(fd, buf, sizeof(buf));
+    } while (len < 0 && errno == EINTR);
+
+    if (len > 0) {
+      for (ssize_t i = 0; i < len; i++) {
+        if (buf[i] == '\n') {
+          client->input[client->input_len] = '\0';
+          handle_command(client->server, client, client->input);
+          client->input_len = 0;
+          if (client->disconnect) {
+            close = true;
+            break;
+          }
+        } else if (client->input_len < IPC_COMMAND_MAX) {
+          client->input[client->input_len++] = buf[i];
+        } else {
+          close = true;
+          break;
+        }
+      }
+    } else if (len == 0) {
+      if (client->input_len > 0) {
+        client->input[client->input_len] = '\0';
+        handle_command(client->server, client, client->input);
+        client->input_len = 0;
+        client->close_after_flush = true;
+        ipc_client_flush(client);
+        close = client->disconnect;
+      } else {
+        close = true;
+      }
+    } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+      close = true;
+    }
+  }
+  if (close) {
+    if (client->event_subscriber) {
+      wlr_log(WLR_DEBUG, "Event client disconnected");
+    }
+    ipc_client_destroy(client);
   }
   return 0;
 }
 
-static int ipc_event_client_handler(int fd, uint32_t mask, void *data) {
-  struct ipc_client *client = data;
-  int result = ipc_client_handle_event(fd, mask, data);
-  if (result != 0 || client->disconnect) {
-    wlr_log(WLR_DEBUG, "Event client disconnected");
-    ipc_client_close(client);
+static void ipc_socket_accept(int fd, struct planar_server *server,
+                              bool event_subscriber) {
+  int client_fd = accept(fd, NULL, NULL);
+  if (client_fd < 0) {
+    wlr_log(WLR_ERROR, "Failed to accept IPC connection: %s", strerror(errno));
+    return;
   }
-  return 0;
+  int flags = fcntl(client_fd, F_GETFL, 0);
+  struct ipc_client *client = calloc(1, sizeof(*client));
+  if (flags < 0 || fcntl(client_fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
+      !client) {
+    close(client_fd);
+    free(client);
+    return;
+  }
+
+  client->fd = client_fd;
+  client->server = server;
+  client->event_subscriber = event_subscriber;
+  struct wl_event_loop *loop = wl_display_get_event_loop(server->wl_display);
+  uint32_t mask = WL_EVENT_ERROR | WL_EVENT_HANGUP;
+  if (!event_subscriber) {
+    mask |= WL_EVENT_READABLE;
+  }
+  client->event_source = wl_event_loop_add_fd(loop, client_fd, mask,
+                                               ipc_client_handler, client);
+  if (!client->event_source) {
+    close(client_fd);
+    free(client);
+    return;
+  }
+
+  struct wl_list *list = event_subscriber ? &server->ipc_event_clients :
+                                            &server->ipc_clients;
+  wl_list_insert(list, &client->link);
+  if (event_subscriber) {
+    wlr_log(WLR_DEBUG, "New event subscriber connected");
+  }
 }
 
 static int ipc_socket_handler(int fd, uint32_t mask, void *data) {
   struct planar_server *server = data;
-
-  if (mask & WL_EVENT_ERROR || mask & WL_EVENT_HANGUP) {
+  if (mask & (WL_EVENT_ERROR | WL_EVENT_HANGUP)) {
     wlr_log(WLR_ERROR, "IPC socket error");
     return 0;
   }
-
   if (mask & WL_EVENT_READABLE) {
-    int client_fd = accept(fd, NULL, NULL);
-    if (client_fd < 0) {
-      wlr_log(WLR_ERROR, "Failed to accept IPC connection: %s",
-              strerror(errno));
-      return 0;
-    }
-
-    struct ipc_client *client = calloc(1, sizeof(*client));
-    struct wl_event_loop *loop = wl_display_get_event_loop(server->wl_display);
-    if (!client || !ipc_client_init(client, client_fd, loop,
-                                    handle_ipc_command, NULL,
-                                    ipc_client_handler)) {
-      wlr_log(WLR_ERROR, "Failed to initialize IPC connection");
-      if (client) {
-        ipc_client_destroy(client);
-        free(client);
-      } else {
-        close(client_fd);
-      }
-      return 0;
-    }
-    client->server = server;
-    wl_list_insert(&server->ipc_clients, &client->link);
+    ipc_socket_accept(fd, server, false);
   }
-
   return 0;
 }
 
 static int ipc_event_socket_handler(int fd, uint32_t mask, void *data) {
   struct planar_server *server = data;
-
-  if (mask & WL_EVENT_ERROR || mask & WL_EVENT_HANGUP) {
+  if (mask & (WL_EVENT_ERROR | WL_EVENT_HANGUP)) {
     wlr_log(WLR_ERROR, "IPC event socket error");
     return 0;
   }
-
   if (mask & WL_EVENT_READABLE) {
-    int client_fd = accept(fd, NULL, NULL);
-    if (client_fd < 0) {
-      wlr_log(WLR_ERROR, "Failed to accept IPC event connection: %s",
-              strerror(errno));
-      return 0;
-    }
-
-    struct ipc_client *client = calloc(1, sizeof(*client));
-    struct wl_event_loop *loop = wl_display_get_event_loop(server->wl_display);
-    if (!client || !ipc_client_init(client, client_fd, loop, NULL, NULL,
-                                    ipc_event_client_handler)) {
-      wlr_log(WLR_ERROR, "Failed to initialize IPC event connection");
-      if (client) {
-        ipc_client_destroy(client);
-        free(client);
-      } else {
-        close(client_fd);
-      }
-      return 0;
-    }
-    client->server = server;
-    wl_list_insert(&server->ipc_event_clients, &client->link);
-    wlr_log(WLR_DEBUG, "New event subscriber connected");
+    ipc_socket_accept(fd, server, true);
   }
-
   return 0;
 }
 
@@ -1258,11 +1342,11 @@ void ipc_finish(struct planar_server *server) {
   struct ipc_client *client, *tmp;
 
   wl_list_for_each_safe(client, tmp, &server->ipc_clients, link) {
-    ipc_client_close(client);
+    ipc_client_destroy(client);
   }
 
   wl_list_for_each_safe(client, tmp, &server->ipc_event_clients, link) {
-    ipc_client_close(client);
+    ipc_client_destroy(client);
   }
 
   if (server->ipc_event_source) {
@@ -1309,9 +1393,9 @@ void ipc_broadcast_event(struct planar_server *server, const char *event_type,
 
   struct ipc_client *client, *tmp;
   wl_list_for_each_safe(client, tmp, &server->ipc_event_clients, link) {
-    if (!ipc_client_queue(client, buf, len) || client->disconnect) {
+    if (!ipc_client_send(client, buf, len) || client->disconnect) {
       wlr_log(WLR_DEBUG, "Event client disconnected");
-      ipc_client_close(client);
+      ipc_client_destroy(client);
     }
   }
 

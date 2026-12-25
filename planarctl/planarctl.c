@@ -7,53 +7,6 @@
 #include <errno.h>
 
 #define BUFFER_SIZE 4096
-#define RESPONSE_MAX (256 * 1024)
-
-static int write_all(int fd, const char *buf, size_t len) {
-    while (len > 0) {
-        ssize_t written = write(fd, buf, len);
-        if (written > 0) {
-            buf += written;
-            len -= written;
-            continue;
-        }
-        if (written < 0 && errno == EINTR) {
-            continue;
-        }
-        return -1;
-    }
-    return 0;
-}
-
-static ssize_t read_response(int fd, char *buf, size_t capacity) {
-    size_t len = 0;
-    while (len < capacity - 1) {
-        ssize_t count = read(fd, buf + len, capacity - 1 - len);
-        if (count > 0) {
-            char *newline = memchr(buf + len, '\n', count);
-            if (newline) {
-                len = newline - buf + 1;
-                break;
-            }
-            len += count;
-            continue;
-        }
-        if (count == 0) {
-            break;
-        }
-        if (errno == EINTR) {
-            continue;
-        }
-        fprintf(stderr, "Failed to read response: %s\n", strerror(errno));
-        return -1;
-    }
-    if (len == capacity - 1 && buf[len - 1] != '\n') {
-        fprintf(stderr, "Response exceeds %d bytes\n", RESPONSE_MAX);
-        return -1;
-    }
-    buf[len] = '\0';
-    return len;
-}
 
 static void print_usage(const char *prog) {
     fprintf(stderr, "Usage: %s [options] <command> [args...]\n", prog);
@@ -180,61 +133,48 @@ static int run_command(int argc, char **argv) {
         return 1;
     }
 
-    size_t command_len = 0;
-    for (int i = 0; i < argc; i++) {
-        size_t remaining = BUFFER_SIZE - 1 - command_len;
-        size_t needed = strlen(argv[i]) + (i > 0 ? 1 : 0);
-        if (needed > remaining) {
-            fprintf(stderr, "Command exceeds %d bytes\n", BUFFER_SIZE - 1);
-            close(fd);
-            return 1;
-        }
-        command_len += needed;
-    }
-
-    char *cmd = malloc(command_len + 2);
-    char *response = malloc(RESPONSE_MAX + 1);
-    if (!cmd || !response) {
-        fprintf(stderr, "Out of memory\n");
-        free(cmd);
-        free(response);
-        close(fd);
-        return 1;
-    }
-
-    size_t pos = 0;
-    for (int i = 0; i < argc; i++) {
+    /* Build command string from arguments */
+    char cmd[BUFFER_SIZE];
+    int pos = 0;
+    for (int i = 0; i < argc && pos < BUFFER_SIZE - 1; i++) {
         if (i > 0) {
             cmd[pos++] = ' ';
         }
-        size_t len = strlen(argv[i]);
+        int len = strlen(argv[i]);
+        if (pos + len >= BUFFER_SIZE - 1) {
+            break;
+        }
         memcpy(cmd + pos, argv[i], len);
         pos += len;
     }
     cmd[pos++] = '\n';
     cmd[pos] = '\0';
 
-    if (write_all(fd, cmd, pos) < 0) {
+    /* Send command */
+    if (write(fd, cmd, pos) < 0) {
         fprintf(stderr, "Failed to send command: %s\n", strerror(errno));
-        free(cmd);
-        free(response);
         close(fd);
         return 1;
     }
-    free(cmd);
 
-    ssize_t len = read_response(fd, response, RESPONSE_MAX + 1);
+    /* Read response */
+    char buf[BUFFER_SIZE];
+    ssize_t len = read(fd, buf, sizeof(buf) - 1);
     close(fd);
 
     if (len < 0) {
-        free(response);
+        fprintf(stderr, "Failed to read response: %s\n", strerror(errno));
         return 1;
     }
 
-    printf("%s", response);
-    int result = strstr(response, "\"ok\":true") ? 0 : 1;
-    free(response);
-    return result;
+    buf[len] = '\0';
+    printf("%s", buf);
+
+    /* Check if response indicates success */
+    if (strstr(buf, "\"ok\":true")) {
+        return 0;
+    }
+    return 1;
 }
 
 static int subscribe_events(void) {
