@@ -11,6 +11,7 @@
 #include "popup.h"
 
 static struct wlr_scene_tree *planar_layer_get_scene(struct planar_output *output, enum zwlr_layer_shell_v1_layer type);
+static void server_layer_shell_new_popup(struct wl_listener *listener, void *data);
 
 static struct planar_output *first_output(struct planar_server *server) {
     if (wl_list_empty(&server->outputs)) {
@@ -140,6 +141,9 @@ void server_layer_shell_surface(struct wl_listener *listener, void *data) {
     planar_layer_surface->surface_commit.notify = server_layer_shell_surface_commit;
     wl_signal_add(&layer_surface->surface->events.commit, &planar_layer_surface->surface_commit);
 
+    planar_layer_surface->new_popup.notify = server_layer_shell_new_popup;
+    wl_signal_add(&layer_surface->events.new_popup, &planar_layer_surface->new_popup);
+
     // Store the planar_layer_surface in the layer_surface's user data
     layer_surface->data = planar_layer_surface;
 }
@@ -171,11 +175,18 @@ void server_layer_shell_surface_destroy(struct wl_listener *listener, void *data
     wl_list_remove(&layer_surface->surface_unmap.link);
     wl_list_remove(&layer_surface->surface_destroy.link);
     wl_list_remove(&layer_surface->surface_commit.link);
+    wl_list_remove(&layer_surface->new_popup.link);
     if (layer_surface->output_link.prev) {
         wl_list_remove(&layer_surface->output_link);
     }
 
     free(layer_surface);
+}
+
+static void server_layer_shell_new_popup(struct wl_listener *listener, void *data) {
+    struct planar_layer_surface *layer_surface =
+        wl_container_of(listener, layer_surface, new_popup);
+    planar_popup_create(data, layer_surface->scene_layer_surface->tree);
 }
 
 void server_layer_shell_surface_commit(struct wl_listener *listener, void *data) {
