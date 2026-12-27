@@ -115,19 +115,10 @@ static bool should_skip_toplevel(struct planar_server *server,
     // Skip unmapped windows
     if (!toplevel_is_mapped(other)) return true;
 
-    // Skip windows in same selection
-    if (selection_count(server) > 1 &&
-        selection_contains(server, moving) &&
-        selection_contains(server, other)) {
-        return true;
+    if (selection_count(server) > 1 && selection_contains(server, moving)) {
+        return selection_contains(server, other);
     }
-
-    // Skip windows in same group
-    if (moving->group && other->group && moving->group == other->group) {
-        return true;
-    }
-
-    return false;
+    return moving->group && moving->group == other->group;
 }
 
 void snap_update(struct planar_server *server, struct planar_toplevel *moving,
@@ -168,19 +159,19 @@ void snap_update(struct planar_server *server, struct planar_toplevel *moving,
     bool found_snap_y = false;
 
     // Check against all other windows
-    int border = server->settings.border_width;
     struct planar_toplevel *other;
     wl_list_for_each(other, &server->active_workspace->toplevels, link) {
         if (should_skip_toplevel(server, moving, other)) continue;
-        if (!other->decoration) continue;
+        struct wlr_box box = {0};
+        toplevel_expand_bounds(other, &box);
+        if (wlr_box_empty(&box)) continue;
 
-        // Other window edges
-        double o_left = other->logical_x;
-        double o_right = other->logical_x + other->decoration->width + 2 * border;
-        double o_center_x = other->logical_x + (other->decoration->width + 2 * border) / 2.0;
-        double o_top = other->logical_y;
-        double o_bottom = other->logical_y + other->decoration->height + 2 * border;
-        double o_center_y = other->logical_y + (other->decoration->height + 2 * border) / 2.0;
+        double o_left = box.x;
+        double o_right = box.x + box.width;
+        double o_center_x = box.x + box.width / 2.0;
+        double o_top = box.y;
+        double o_bottom = box.y + box.height;
+        double o_center_y = box.y + box.height / 2.0;
 
         // Vertical snaps (X-axis alignment)
         double v_snaps[][2] = {

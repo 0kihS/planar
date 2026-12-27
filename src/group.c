@@ -4,6 +4,8 @@
 #include "decoration.h"
 #include "workspaces.h"
 #include "ipc.h"
+#include "cursor.h"
+#include <math.h>
 
 #include <json-c/json.h>
 #include <stdlib.h>
@@ -50,6 +52,8 @@ static json_object *group_window_event(const char *group_id, const char *window_
 }
 
 struct planar_group *group_create(struct planar_server *server, const char *group_id) {
+    if (group_id && find_group_by_id(server, group_id)) return NULL;
+
     struct planar_group *group = calloc(1, sizeof(*group));
     if (!group) {
         return NULL;
@@ -61,7 +65,9 @@ struct planar_group *group_create(struct planar_server *server, const char *grou
         group->group_id = strdup(group_id);
     } else {
         char buf[32];
-        snprintf(buf, sizeof(buf), "group:%u", next_group_id++);
+        do {
+            snprintf(buf, sizeof(buf), "group:%u", next_group_id++);
+        } while (find_group_by_id(server, buf));
         group->group_id = strdup(buf);
     }
 
@@ -116,35 +122,25 @@ void group_destroy(struct planar_group *group) {
     free(group);
 }
 
+static struct planar_toplevel *group_get_anchor(struct planar_group *group) {
+    if (!group || wl_list_empty(&group->members)) return NULL;
+
+    struct planar_group_member *first = wl_container_of(group->members.next, first, link);
+    return first->toplevel;
+}
+
 bool group_add_toplevel(struct planar_group *group, struct planar_toplevel *toplevel) {
     if (!group || !toplevel) return false;
+    if (toplevel->group == group) return true;
 
-    // Already in a group? Remove from it first
-    if (toplevel->group) {
-        struct planar_group *old_group = toplevel->group;
-        group_remove_toplevel(old_group, toplevel);
-        // Destroy the old group if it's now empty
-        if (group_is_empty(old_group)) {
-            group_destroy(old_group);
-        }
-    }
+    struct planar_toplevel *anchor = group_get_anchor(group);
+    if (anchor && anchor->workspace != toplevel->workspace) return false;
 
     struct planar_group_member *member = calloc(1, sizeof(*member));
     if (!member) return false;
 
+    group_remove_toplevel_from_any(group->server, toplevel);
     member->toplevel = toplevel;
-
-    // Calculate offset from anchor (first member)
-    struct planar_toplevel *anchor = group_get_anchor(group);
-    if (anchor) {
-        member->offset_x = toplevel->logical_x - anchor->logical_x;
-        member->offset_y = toplevel->logical_y - anchor->logical_y;
-    } else {
-        // This is the first member (anchor), offset is 0
-        member->offset_x = 0;
-        member->offset_y = 0;
-    }
-
     wl_list_insert(group->members.prev, &member->link);  // append to end
     toplevel->group = group;
 
@@ -166,8 +162,6 @@ bool group_remove_toplevel(struct planar_group *group, struct planar_toplevel *t
     struct planar_group_member *member = group_find_member(group, toplevel);
     if (!member) return false;
 
-    bool was_anchor = (member == wl_container_of(group->members.next, member, link));
-
     // Broadcast group_remove event before removing
     if (group->server && toplevel->window_id) {
         ipc_broadcast_json_event(group->server, "group_remove",
@@ -181,11 +175,6 @@ bool group_remove_toplevel(struct planar_group *group, struct planar_toplevel *t
     // Reset decoration color for removed window
     if (toplevel->decoration) {
         decoration_update_geometry(toplevel->decoration);
-    }
-
-    // If we removed the anchor, recalculate offsets for remaining members
-    if (was_anchor && !group_is_empty(group)) {
-        group_recalculate_offsets(group);
     }
 
     return true;
@@ -226,13 +215,6 @@ struct planar_group_member *group_find_member(struct planar_group *group, struct
         }
     }
     return NULL;
-}
-
-struct planar_toplevel *group_get_anchor(struct planar_group *group) {
-    if (!group || wl_list_empty(&group->members)) return NULL;
-
-    struct planar_group_member *first = wl_container_of(group->members.next, first, link);
-    return first->toplevel;
 }
 
 bool group_is_empty(struct planar_group *group) {
@@ -276,48 +258,6 @@ void group_move_to(struct planar_group *group, double x, double y) {
     group_move_by(group, delta_x, delta_y);
 }
 
-void group_move_to_workspace(struct planar_group *group, struct planar_workspace *target_ws) {
-    if (!group || !target_ws) return;
-
-    struct planar_group_member *member;
-    wl_list_for_each(member, &group->members, link) {
-        struct planar_toplevel *toplevel = member->toplevel;
-        if (!toplevel || toplevel->workspace == target_ws) continue;
-
-        // Remove from current workspace's toplevel list
-        wl_list_remove(&toplevel->link);
-
-        // Add to target workspace's toplevel list
-        wl_list_insert(&target_ws->toplevels, &toplevel->link);
-
-        // Reparent in scene graph
-        wlr_scene_node_reparent(&toplevel->container->node, target_ws->scene_tree);
-
-        // Update workspace reference
-        toplevel->workspace = target_ws;
-
-        scale_toplevel(toplevel);
-    }
-}
-
-void group_recalculate_offsets(struct planar_group *group) {
-    if (!group || group_is_empty(group)) return;
-
-    struct planar_toplevel *anchor = group_get_anchor(group);
-    if (!anchor) return;
-
-    struct planar_group_member *member;
-    wl_list_for_each(member, &group->members, link) {
-        if (member->toplevel == anchor) {
-            member->offset_x = 0;
-            member->offset_y = 0;
-        } else {
-            member->offset_x = member->toplevel->logical_x - anchor->logical_x;
-            member->offset_y = member->toplevel->logical_y - anchor->logical_y;
-        }
-    }
-}
-
 void group_update_decorations(struct planar_group *group) {
     if (!group) return;
 
@@ -329,39 +269,148 @@ void group_update_decorations(struct planar_group *group) {
     }
 }
 
-void group_get_bounds(struct planar_group *group,
-                      double *out_x, double *out_y,
-                      int *out_width, int *out_height) {
-    if (!group || group_is_empty(group)) {
-        *out_x = 0;
-        *out_y = 0;
-        *out_width = 0;
-        *out_height = 0;
-        return;
-    }
-
-    double min_x = 1e9, min_y = 1e9;
-    double max_x = -1e9, max_y = -1e9;
-
-    int border = group->server ? group->server->settings.border_width : 4;
+bool group_get_bounds(struct planar_group *group, struct wlr_box *bounds) {
+    *bounds = (struct wlr_box){0};
     struct planar_group_member *member;
     wl_list_for_each(member, &group->members, link) {
-        struct planar_toplevel *toplevel = member->toplevel;
-        if (!toplevel || !toplevel->decoration) continue;
+        toplevel_expand_bounds(member->toplevel, bounds);
+    }
+    return !wlr_box_empty(bounds);
+}
 
-        double x1 = toplevel->logical_x;
-        double y1 = toplevel->logical_y;
-        double x2 = x1 + toplevel->decoration->width + 2 * border;
-        double y2 = y1 + toplevel->decoration->height + 2 * border;
+bool group_tile(struct planar_group *group, struct planar_toplevel *origin) {
+    double x = 0, y = 0;
+    bool started = false;
+    struct planar_group_member *member;
+    wl_list_for_each(member, &group->members, link) {
+        struct planar_toplevel *window = member->toplevel;
+        struct wlr_box box = {0};
+        toplevel_expand_bounds(window, &box);
+        if (wlr_box_empty(&box)) continue;
 
-        if (x1 < min_x) min_x = x1;
-        if (y1 < min_y) min_y = y1;
-        if (x2 > max_x) max_x = x2;
-        if (y2 > max_y) max_y = y2;
+        if (!started) {
+            if (!origin) origin = window;
+            x = origin->logical_x;
+            y = origin->logical_y;
+            started = true;
+        }
+        move_toplevel(window, x, y);
+        x += box.width + 10;
+    }
+    return started;
+}
+
+static struct planar_toplevel *group_focus_target(struct planar_group *group) {
+    // Workspace order is most recently focused first.
+    struct planar_toplevel *anchor = group_get_anchor(group);
+    if (!anchor) return NULL;
+
+    struct planar_toplevel *window;
+    wl_list_for_each(window, &anchor->workspace->toplevels, link) {
+        if (window->group == group && window->mapped) return window;
+    }
+    return NULL;
+}
+
+static struct wlr_box group_viewport(struct planar_server *server) {
+    struct wlr_output *output = wlr_output_layout_output_at(
+        server->output_layout, server->cursor->x, server->cursor->y);
+    if (!output) return (struct wlr_box){0};
+
+    struct wlr_box viewport;
+    wlr_output_layout_get_box(server->output_layout, output, &viewport);
+    struct planar_output *view;
+    wl_list_for_each(view, &server->outputs, link) {
+        if (view->wlr_output != output) continue;
+        if (!wlr_box_empty(&view->usable_area)) {
+            viewport.x += view->usable_area.x;
+            viewport.y += view->usable_area.y;
+            viewport.width = view->usable_area.width;
+            viewport.height = view->usable_area.height;
+        }
+        break;
+    }
+    return viewport;
+}
+
+bool group_fit(struct planar_group *group) {
+    struct planar_toplevel *target = group_focus_target(group);
+    if (!target) return false;
+
+    struct planar_server *server = group->server;
+    if (wlr_seat_keyboard_has_grab(server->seat)) return false;
+
+    struct wlr_box bounds;
+    if (!group_get_bounds(group, &bounds)) return false;
+
+    struct wlr_box viewport = group_viewport(server);
+    if (wlr_box_empty(&viewport)) return false;
+
+    struct planar_workspace *ws = target->workspace;
+    if (ws != server->active_workspace && !switch_to_workspace(server, ws->index)) {
+        return false;
     }
 
-    *out_x = min_x;
-    *out_y = min_y;
-    *out_width = (int)(max_x - min_x);
-    *out_height = (int)(max_y - min_y);
+    // Leave a margin around the group and respect the workspace zoom limits.
+    double scale = 0.9 * fmin((double)viewport.width / bounds.width,
+                              (double)viewport.height / bounds.height);
+    double cx = viewport.x + viewport.width / 2.0;
+    double cy = viewport.y + viewport.height / 2.0;
+    update_workspace_scale(server, scale, cx, cy);
+    set_workspace_offset(server,
+        lround(cx - (bounds.x + bounds.width / 2.0) * ws->scale),
+        lround(cy - (bounds.y + bounds.height / 2.0) * ws->scale));
+    focus_toplevel(target, toplevel_get_surface(target));
+    if (server->cursor_mode == PLANAR_CURSOR_PASSTHROUGH) {
+        process_cursor_motion(server, server->cursor->x, server->cursor->y, 0);
+    }
+    return true;
+}
+
+bool group_focus_direction(struct planar_server *server, int dx, int dy) {
+    struct planar_workspace *ws = server->active_workspace;
+    struct planar_toplevel *focused = find_toplevel_by_surface(server,
+        server->seat->keyboard_state.focused_surface);
+    struct wlr_box origin = {0};
+    double x, y;
+    if (focused && focused->workspace == ws) {
+        if (focused->group) {
+            group_get_bounds(focused->group, &origin);
+        } else {
+            toplevel_expand_bounds(focused, &origin);
+        }
+        if (wlr_box_empty(&origin)) return false;
+        x = origin.x + origin.width / 2.0;
+        y = origin.y + origin.height / 2.0;
+    } else {
+        origin = group_viewport(server);
+        if (wlr_box_empty(&origin)) return false;
+        x = (origin.x + origin.width / 2.0 - ws->global_offset.x) / ws->scale;
+        y = (origin.y + origin.height / 2.0 - ws->global_offset.y) / ws->scale;
+    }
+
+    struct planar_group *group, *best = NULL;
+    double best_score = INFINITY;
+    wl_list_for_each(group, &server->groups, link) {
+        struct planar_toplevel *anchor = group_get_anchor(group);
+        if (!anchor || anchor->workspace != ws) continue;
+
+        struct wlr_box bounds;
+        if (!group_get_bounds(group, &bounds)) continue;
+        double vx = bounds.x + bounds.width / 2.0 - x;
+        double vy = bounds.y + bounds.height / 2.0 - y;
+        double forward = vx * dx + vy * dy;
+        double sideways = fabs(vx * dy - vy * dx);
+        // Stay within 45 degrees of the requested axis and favor alignment.
+        if (forward <= 0 || sideways > forward) continue;
+        double score = forward + 2 * sideways;
+        if (score < best_score || (score == best_score &&
+                strcmp(group->group_id, best->group_id) < 0)) {
+            best = group;
+            best_score = score;
+        }
+    }
+
+    // Consume the shortcut at the edge without wrapping or moving the view.
+    return !best || group_fit(best);
 }

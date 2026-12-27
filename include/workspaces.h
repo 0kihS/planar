@@ -20,6 +20,7 @@ struct planar_workspace {
 };
 
 bool switch_to_workspace(struct planar_server *server, int index);
+void move_to_workspace(struct planar_toplevel *toplevel, struct planar_workspace *target);
 bool active_toplevel_to_workspace(struct planar_server *server, int index);
 void update_workspace_offset(struct planar_server *server, int offset_x, int offset_y);
 void set_workspace_offset(struct planar_server *server, int offset_x, int offset_y);

@@ -73,6 +73,7 @@ struct wlr_surface *toplevel_get_surface(struct planar_toplevel *toplevel);
 const char *toplevel_get_app_id(struct planar_toplevel *toplevel);
 const char *toplevel_get_title(struct planar_toplevel *toplevel);
 bool toplevel_is_mapped(struct planar_toplevel *toplevel);
+void toplevel_expand_bounds(struct planar_toplevel *toplevel, struct wlr_box *bounds);
 void toplevel_get_geometry(struct planar_toplevel *toplevel, struct wlr_box *box);
 void toplevel_set_size(struct planar_toplevel *toplevel, int width, int height);
 void toplevel_close(struct planar_toplevel *toplevel);

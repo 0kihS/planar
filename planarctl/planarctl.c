@@ -41,6 +41,8 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "                              Move entire group to position\n");
     fprintf(stderr, "  group color <group_id> <R G B A>\n");
     fprintf(stderr, "                              Set group border color\n");
+    fprintf(stderr, "  group fit [group_id]        Fit the named or focused group on the current output\n");
+    fprintf(stderr, "  group focus <direction>     Fit a group to the left, right, up or down\\n");
     fprintf(stderr, "  group tile <group_id>       Tile all windows in a group\n");
     fprintf(stderr, "  group create_from_selection Create group from current selection\n");
     fprintf(stderr, "  tile_focused_group          Tile the group of the focused window\n");

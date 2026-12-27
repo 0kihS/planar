@@ -269,6 +269,33 @@ bool toplevel_is_mapped(struct planar_toplevel *toplevel) {
     return toplevel != NULL && toplevel->mapped;
 }
 
+// Accumulate outer window rectangles in workspace coordinates.
+void toplevel_expand_bounds(struct planar_toplevel *toplevel, struct wlr_box *bounds) {
+    if (!toplevel->mapped) return;
+
+    struct wlr_box box;
+    toplevel_get_geometry(toplevel, &box);
+    if (wlr_box_empty(&box)) return;
+
+    box.x = (int)toplevel->logical_x;
+    box.y = (int)toplevel->logical_y;
+    if (toplevel->decoration) {
+        box.width += 2 * toplevel->server->settings.border_width;
+        box.height += 2 * toplevel->server->settings.border_width;
+    }
+    if (wlr_box_empty(bounds)) {
+        *bounds = box;
+        return;
+    }
+
+    int right = fmax(bounds->x + bounds->width, box.x + box.width);
+    int bottom = fmax(bounds->y + bounds->height, box.y + box.height);
+    bounds->x = fmin(bounds->x, box.x);
+    bounds->y = fmin(bounds->y, box.y);
+    bounds->width = right - bounds->x;
+    bounds->height = bottom - bounds->y;
+}
+
 void toplevel_get_geometry(struct planar_toplevel *toplevel, struct wlr_box *box) {
     memset(box, 0, sizeof(*box));
 
@@ -412,10 +439,10 @@ static void focus_surface(struct planar_server *server, struct wlr_surface *surf
     set_surface_activated(root_surface, true);
 
     struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(seat);
-    if (keyboard != NULL) {
-        wlr_seat_keyboard_notify_enter(seat, root_surface,
-            keyboard->keycodes, keyboard->num_keycodes, &keyboard->modifiers);
-    }
+    wlr_seat_keyboard_notify_enter(seat, root_surface,
+        keyboard ? keyboard->keycodes : NULL,
+        keyboard ? keyboard->num_keycodes : 0,
+        keyboard ? &keyboard->modifiers : NULL);
 }
 
 static void begin_interactive(struct planar_toplevel *toplevel,
@@ -594,6 +621,7 @@ static void handle_toplevel_map(struct planar_toplevel *toplevel) {
 }
 
 static void handle_toplevel_unmap(struct planar_toplevel *toplevel) {
+    selection_remove(toplevel->server, toplevel);
     toplevel->mapped = false;
     toplevel_emit_close_event(toplevel);
 

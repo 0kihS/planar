@@ -88,6 +88,31 @@ bool switch_to_workspace(struct planar_server *server, int index) {
     return true;
 }
 
+static void move_workspace_member(struct planar_toplevel *toplevel, struct planar_workspace *target) {
+    if (toplevel->workspace == target) return;
+
+    selection_remove(toplevel->server, toplevel);
+    // Unmapped members join the target list when they map again.
+    if (toplevel->listed) {
+        wl_list_remove(&toplevel->link);
+        wl_list_insert(&target->toplevels, &toplevel->link);
+    }
+    toplevel->workspace = target;
+    wlr_scene_node_reparent(&toplevel->container->node, target->scene_tree);
+    scale_toplevel(toplevel);
+}
+
+void move_to_workspace(struct planar_toplevel *toplevel, struct planar_workspace *target) {
+    if (toplevel->group) {
+        struct planar_group_member *member;
+        wl_list_for_each(member, &toplevel->group->members, link) {
+            move_workspace_member(member->toplevel, target);
+        }
+    } else {
+        move_workspace_member(toplevel, target);
+    }
+}
+
 bool active_toplevel_to_workspace(struct planar_server *server, int index) {
     struct planar_workspace *new_workspace = workspace_by_index(server, index);
     if (!new_workspace) {
@@ -101,19 +126,7 @@ bool active_toplevel_to_workspace(struct planar_server *server, int index) {
         return false;
     }
 
-    if (toplevel->workspace == new_workspace) {
-        return true;
-    }
-
-    if (toplevel->group) {
-        group_move_to_workspace(toplevel->group, new_workspace);
-    } else {
-        wl_list_remove(&toplevel->link);
-        wl_list_insert(&new_workspace->toplevels, &toplevel->link);
-        toplevel->workspace = new_workspace;
-        wlr_scene_node_reparent(&toplevel->container->node, new_workspace->scene_tree);
-        scale_toplevel(toplevel);
-    }
+    move_to_workspace(toplevel, new_workspace);
     return true;
 }
 

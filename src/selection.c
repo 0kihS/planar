@@ -18,6 +18,7 @@ const float *selection_get_color(void) {
 bool selection_add(struct planar_server *server, struct planar_toplevel *toplevel) {
     if (!server || !toplevel) return false;
 
+    if (!toplevel->mapped || toplevel->workspace != server->active_workspace) return false;
     if (selection_contains(server, toplevel)) return false;
 
     struct planar_selection_entry *entry = calloc(1, sizeof(*entry));
@@ -178,16 +179,11 @@ static bool box_intersects_toplevel(struct planar_server *server,
                                     double box_x1, double box_y1,
                                     double box_x2, double box_y2,
                                     struct planar_toplevel *toplevel) {
-    if (!toplevel || !toplevel->decoration) return false;
+    struct wlr_box box = {0};
+    toplevel_expand_bounds(toplevel, &box);
+    if (wlr_box_empty(&box)) return false;
 
-    struct planar_workspace *ws = toplevel->workspace;
-    if (!ws || ws != server->active_workspace) return false;
-
-    double tl_x1 = toplevel->logical_x;
-    double tl_y1 = toplevel->logical_y;
-    double tl_x2 = tl_x1 + toplevel->decoration->width;
-    double tl_y2 = tl_y1 + toplevel->decoration->height;
-
+    struct planar_workspace *ws = server->active_workspace;
     // Convert input global box coordinates to logical coordinates
     double bl_x1 = (box_x1 - ws->global_offset.x) / ws->scale;
     double bl_y1 = (box_y1 - ws->global_offset.y) / ws->scale;
@@ -197,7 +193,7 @@ static bool box_intersects_toplevel(struct planar_server *server,
     if (bl_x1 > bl_x2) { double t = bl_x1; bl_x1 = bl_x2; bl_x2 = t; }
     if (bl_y1 > bl_y2) { double t = bl_y1; bl_y1 = bl_y2; bl_y2 = t; }
 
-    return !(tl_x2 < bl_x1 || tl_x1 > bl_x2 || tl_y2 < bl_y1 || tl_y1 > bl_y2);
+    return !(box.x + box.width < bl_x1 || box.x > bl_x2 || box.y + box.height < bl_y1 || box.y > bl_y2);
 }
 
 void selection_finish_box(struct planar_server *server) {
@@ -232,39 +228,10 @@ void selection_cancel_box(struct planar_server *server) {
     }
 }
 
-void selection_get_bounds(struct planar_server *server,
-                          double *out_x, double *out_y,
-                          int *out_width, int *out_height) {
-    if (!server || selection_count(server) == 0) {
-        *out_x = 0;
-        *out_y = 0;
-        *out_width = 0;
-        *out_height = 0;
-        return;
-    }
-
-    double min_x = 1e9, min_y = 1e9;
-    double max_x = -1e9, max_y = -1e9;
-
-    int border = server->settings.border_width;
+void selection_get_bounds(struct planar_server *server, struct wlr_box *bounds) {
+    *bounds = (struct wlr_box){0};
     struct planar_selection_entry *entry;
     wl_list_for_each(entry, &server->selected_toplevels, link) {
-        struct planar_toplevel *toplevel = entry->toplevel;
-        if (!toplevel || !toplevel->decoration) continue;
-
-        double x1 = toplevel->logical_x;
-        double y1 = toplevel->logical_y;
-        double x2 = x1 + toplevel->decoration->width + 2 * border;
-        double y2 = y1 + toplevel->decoration->height + 2 * border;
-
-        if (x1 < min_x) min_x = x1;
-        if (y1 < min_y) min_y = y1;
-        if (x2 > max_x) max_x = x2;
-        if (y2 > max_y) max_y = y2;
+        toplevel_expand_bounds(entry->toplevel, bounds);
     }
-
-    *out_x = min_x;
-    *out_y = min_y;
-    *out_width = (int)(max_x - min_x);
-    *out_height = (int)(max_y - min_y);
 }
