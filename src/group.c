@@ -118,6 +118,7 @@ void group_destroy(struct planar_group *group) {
 
 bool group_add_toplevel(struct planar_group *group, struct planar_toplevel *toplevel) {
     if (!group || !toplevel) return false;
+    if (toplevel->group == group) return true;
 
     // Already in a group? Remove from it first
     if (toplevel->group) {
@@ -284,11 +285,11 @@ void group_move_to_workspace(struct planar_group *group, struct planar_workspace
         struct planar_toplevel *toplevel = member->toplevel;
         if (!toplevel || toplevel->workspace == target_ws) continue;
 
-        // Remove from current workspace's toplevel list
-        wl_list_remove(&toplevel->link);
-
-        // Add to target workspace's toplevel list
-        wl_list_insert(&target_ws->toplevels, &toplevel->link);
+        // Unmapped members join the target list when they map again.
+        if (toplevel->listed) {
+            wl_list_remove(&toplevel->link);
+            wl_list_insert(&target_ws->toplevels, &toplevel->link);
+        }
 
         // Reparent in scene graph
         wlr_scene_node_reparent(&toplevel->container->node, target_ws->scene_tree);
