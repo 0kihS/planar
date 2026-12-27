@@ -728,15 +728,7 @@ bool ipc_dispatch_command(struct planar_server *server, const char *cmd) {
           }
         }
         if (target_ws && target_ws != toplevel->workspace) {
-          if (toplevel->group) {
-            group_move_to_workspace(toplevel->group, target_ws);
-          } else {
-            wl_list_remove(&toplevel->link);
-            wl_list_insert(&target_ws->toplevels, &toplevel->link);
-            wlr_scene_node_reparent(&toplevel->container->node, target_ws->scene_tree);
-            toplevel->workspace = target_ws;
-            scale_toplevel(toplevel);
-          }
+          move_to_workspace(toplevel, target_ws);
           return true;
         }
       }
@@ -836,26 +828,7 @@ bool ipc_dispatch_command(struct planar_server *server, const char *cmd) {
     if (!focused) return false;
 
     struct planar_toplevel *toplevel = find_toplevel_by_surface(server, focused);
-    if (toplevel && toplevel->group) {
-      struct planar_group *group = toplevel->group;
-      double base_x = toplevel->logical_x;
-      double base_y = toplevel->logical_y;
-
-      struct planar_group_member *member;
-      double x = base_x;
-      wl_list_for_each(member, &group->members, link) {
-        struct planar_toplevel *t = member->toplevel;
-        double win_w = t->decoration ? t->decoration->width : 100;
-
-        move_toplevel(t, x, base_y);
-        x += win_w + 10;
-      }
-
-      group_recalculate_offsets(group);
-      group_update_decorations(group);
-      return true;
-    }
-    return false;
+    return toplevel && toplevel->group && group_tile(toplevel->group, toplevel);
   }
 
   if (strncmp(cmd, "group ", 6) == 0) {
@@ -945,31 +918,7 @@ bool ipc_dispatch_command(struct planar_server *server, const char *cmd) {
       const char *group_id = subcmd + 5;
       while (*group_id == ' ') group_id++;
       struct planar_group *group = find_group_by_id(server, group_id);
-      if (!group || group_member_count(group) == 0) return false;
-
-      /* Get the anchor position */
-      struct planar_toplevel *anchor = group_get_anchor(group);
-      if (!anchor) return false;
-      double base_x = anchor->logical_x;
-      double base_y = anchor->logical_y;
-
-      /* Tile members horizontally from anchor */
-      struct planar_group_member *member;
-      double x = base_x;
-      wl_list_for_each(member, &group->members, link) {
-        struct planar_toplevel *t = member->toplevel;
-        double win_w = t->decoration ? t->decoration->width : 100;
-        
-        t->logical_x = x;
-        t->logical_y = base_y;
-        scale_toplevel(t);
-        
-        x += win_w + 10; /* 10px gap */
-      }
-      
-      group_recalculate_offsets(group);
-      group_update_decorations(group);
-      return true;
+      return group && group_tile(group, NULL);
     }
 
     return false;

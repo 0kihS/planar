@@ -314,51 +314,22 @@ void process_cursor_move(struct planar_server *server, uint32_t time) {
     bool is_selection_move = selection_count(server) > 1 && selection_contains(server, toplevel);
     bool is_group_move = toplevel->group != NULL;
 
-    // Apply snap detection
     if (server->settings.snap_enabled) {
+        struct wlr_box bounds = {0};
         if (is_selection_move) {
-            // Get selection bounding box
-            double bounds_x, bounds_y;
-            int bounds_w, bounds_h;
-            selection_get_bounds(server, &bounds_x, &bounds_y, &bounds_w, &bounds_h);
-
-            // Calculate where the bounding box would move to
-            double delta_x = new_logical_x - toplevel->logical_x;
-            double delta_y = new_logical_y - toplevel->logical_y;
-            double new_bounds_x = bounds_x + delta_x;
-            double new_bounds_y = bounds_y + delta_y;
-
-            // Snap using the bounding box (pass toplevel for skip logic)
-            snap_update(server, toplevel, &new_bounds_x, &new_bounds_y, bounds_w, bounds_h);
-
-            // Convert back to toplevel position
-            new_logical_x = toplevel->logical_x + (new_bounds_x - bounds_x);
-            new_logical_y = toplevel->logical_y + (new_bounds_y - bounds_y);
+            selection_get_bounds(server, &bounds);
         } else if (is_group_move) {
-            // Get group bounding box
-            double bounds_x, bounds_y;
-            int bounds_w, bounds_h;
-            group_get_bounds(toplevel->group, &bounds_x, &bounds_y, &bounds_w, &bounds_h);
+            group_get_bounds(toplevel->group, &bounds);
+        } else {
+            toplevel_expand_bounds(toplevel, &bounds);
+        }
 
-            // Calculate where the bounding box would move to
-            double delta_x = new_logical_x - toplevel->logical_x;
-            double delta_y = new_logical_y - toplevel->logical_y;
-            double new_bounds_x = bounds_x + delta_x;
-            double new_bounds_y = bounds_y + delta_y;
-
-            // Snap using the bounding box
-            snap_update(server, toplevel, &new_bounds_x, &new_bounds_y, bounds_w, bounds_h);
-
-            // Convert back to toplevel position
-            new_logical_x = toplevel->logical_x + (new_bounds_x - bounds_x);
-            new_logical_y = toplevel->logical_y + (new_bounds_y - bounds_y);
-        } else if (toplevel->decoration) {
-            // Single window snap
-            int border = server->settings.border_width;
-            int moving_width = toplevel->decoration->width + 2 * border;
-            int moving_height = toplevel->decoration->height + 2 * border;
-            snap_update(server, toplevel, &new_logical_x, &new_logical_y,
-                        moving_width, moving_height);
+        if (!wlr_box_empty(&bounds)) {
+            double x = bounds.x + new_logical_x - toplevel->logical_x;
+            double y = bounds.y + new_logical_y - toplevel->logical_y;
+            snap_update(server, toplevel, &x, &y, bounds.width, bounds.height);
+            new_logical_x = toplevel->logical_x + x - bounds.x;
+            new_logical_y = toplevel->logical_y + y - bounds.y;
         }
     }
 
