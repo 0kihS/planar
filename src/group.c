@@ -4,6 +4,8 @@
 #include "decoration.h"
 #include "workspaces.h"
 #include "ipc.h"
+#include "cursor.h"
+#include <math.h>
 
 #include <json-c/json.h>
 #include <stdlib.h>
@@ -296,4 +298,84 @@ bool group_tile(struct planar_group *group, struct planar_toplevel *origin) {
         x += box.width + 10;
     }
     return started;
+}
+
+static struct planar_toplevel *group_focus_target(struct planar_group *group) {
+    // Workspace order is most recently focused first.
+    struct planar_toplevel *anchor = group_get_anchor(group);
+    if (!anchor) return NULL;
+
+    struct planar_toplevel *window;
+    wl_list_for_each(window, &anchor->workspace->toplevels, link) {
+        if (window->group == group && window->mapped) return window;
+    }
+    return NULL;
+}
+
+bool group_fit(struct planar_group *group) {
+    struct planar_toplevel *target = group_focus_target(group);
+    if (!target) return false;
+
+    struct planar_server *server = group->server;
+    if (wlr_seat_keyboard_has_grab(server->seat)) return false;
+
+    struct wlr_box bounds;
+    if (!group_get_bounds(group, &bounds)) return false;
+
+    struct wlr_output *output = wlr_output_layout_output_at(
+        server->output_layout, server->cursor->x, server->cursor->y);
+    if (!output) return false;
+
+    struct wlr_box viewport;
+    wlr_output_layout_get_box(server->output_layout, output, &viewport);
+    struct planar_output *view;
+    wl_list_for_each(view, &server->outputs, link) {
+        if (view->wlr_output != output) continue;
+        if (!wlr_box_empty(&view->usable_area)) {
+            viewport.x += view->usable_area.x;
+            viewport.y += view->usable_area.y;
+            viewport.width = view->usable_area.width;
+            viewport.height = view->usable_area.height;
+        }
+        break;
+    }
+
+    struct planar_workspace *ws = target->workspace;
+    if (ws != server->active_workspace && !switch_to_workspace(server, ws->index)) {
+        return false;
+    }
+
+    // Leave a margin around the group and respect the workspace zoom limits.
+    double scale = 0.9 * fmin((double)viewport.width / bounds.width,
+                              (double)viewport.height / bounds.height);
+    double cx = viewport.x + viewport.width / 2.0;
+    double cy = viewport.y + viewport.height / 2.0;
+    update_workspace_scale(server, scale, cx, cy);
+    set_workspace_offset(server,
+        lround(cx - (bounds.x + bounds.width / 2.0) * ws->scale),
+        lround(cy - (bounds.y + bounds.height / 2.0) * ws->scale));
+    focus_toplevel(target, toplevel_get_surface(target));
+    if (server->cursor_mode == PLANAR_CURSOR_PASSTHROUGH) {
+        process_cursor_motion(server, server->cursor->x, server->cursor->y, 0);
+    }
+    return true;
+}
+
+bool group_cycle(struct planar_server *server, bool backwards) {
+    struct planar_toplevel *focused = find_toplevel_by_surface(server,
+        server->seat->keyboard_state.focused_surface);
+    struct wl_list *head = &server->groups;
+    struct wl_list *start = focused && focused->group ? &focused->group->link : head;
+    struct wl_list *link = start;
+    // Groups are inserted at the head, so prev walks in creation order.
+    do {
+        link = backwards ? link->next : link->prev;
+        if (link == head) continue;
+        struct planar_group *group = wl_container_of(link, group, link);
+        struct planar_toplevel *anchor = group_get_anchor(group);
+        if (anchor && anchor->workspace == server->active_workspace && group_fit(group)) {
+            return true;
+        }
+    } while (link != start);
+    return false;
 }

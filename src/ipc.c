@@ -834,6 +834,19 @@ bool ipc_dispatch_command(struct planar_server *server, const char *cmd) {
   if (strncmp(cmd, "group ", 6) == 0) {
     const char *subcmd = cmd + 6;
 
+    if (strcmp(subcmd, "fit") == 0) {
+      struct planar_toplevel *focused = find_toplevel_by_surface(server,
+          server->seat->keyboard_state.focused_surface);
+      return focused && focused->group && group_fit(focused->group);
+    }
+    if (strncmp(subcmd, "fit ", 4) == 0) {
+      struct planar_group *group = find_group_by_id(server, subcmd + 4);
+      return group && group_fit(group);
+    }
+    if (strcmp(subcmd, "next") == 0 || strcmp(subcmd, "prev") == 0) {
+      return group_cycle(server, strcmp(subcmd, "prev") == 0);
+    }
+
     if (strncmp(subcmd, "create", 6) == 0 && (subcmd[6] == ' ' || subcmd[6] == '\0')) {
       const char *name = subcmd + 6;
       while (*name == ' ') name++;

@@ -439,10 +439,10 @@ static void focus_surface(struct planar_server *server, struct wlr_surface *surf
     set_surface_activated(root_surface, true);
 
     struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(seat);
-    if (keyboard != NULL) {
-        wlr_seat_keyboard_notify_enter(seat, root_surface,
-            keyboard->keycodes, keyboard->num_keycodes, &keyboard->modifiers);
-    }
+    wlr_seat_keyboard_notify_enter(seat, root_surface,
+        keyboard ? keyboard->keycodes : NULL,
+        keyboard ? keyboard->num_keycodes : 0,
+        keyboard ? &keyboard->modifiers : NULL);
 }
 
 static void begin_interactive(struct planar_toplevel *toplevel,
