@@ -843,8 +843,13 @@ bool ipc_dispatch_command(struct planar_server *server, const char *cmd) {
       struct planar_group *group = find_group_by_id(server, subcmd + 4);
       return group && group_fit(group);
     }
-    if (strcmp(subcmd, "next") == 0 || strcmp(subcmd, "prev") == 0) {
-      return group_cycle(server, strcmp(subcmd, "prev") == 0);
+    if (strncmp(subcmd, "focus ", 6) == 0) {
+      const char *direction = subcmd + 6;
+      if (strcmp(direction, "left") == 0) return group_focus_direction(server, -1, 0);
+      if (strcmp(direction, "right") == 0) return group_focus_direction(server, 1, 0);
+      if (strcmp(direction, "up") == 0) return group_focus_direction(server, 0, -1);
+      if (strcmp(direction, "down") == 0) return group_focus_direction(server, 0, 1);
+      return false;
     }
 
     if (strncmp(subcmd, "create", 6) == 0 && (subcmd[6] == ' ' || subcmd[6] == '\0')) {

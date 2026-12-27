@@ -312,19 +312,10 @@ static struct planar_toplevel *group_focus_target(struct planar_group *group) {
     return NULL;
 }
 
-bool group_fit(struct planar_group *group) {
-    struct planar_toplevel *target = group_focus_target(group);
-    if (!target) return false;
-
-    struct planar_server *server = group->server;
-    if (wlr_seat_keyboard_has_grab(server->seat)) return false;
-
-    struct wlr_box bounds;
-    if (!group_get_bounds(group, &bounds)) return false;
-
+static struct wlr_box group_viewport(struct planar_server *server) {
     struct wlr_output *output = wlr_output_layout_output_at(
         server->output_layout, server->cursor->x, server->cursor->y);
-    if (!output) return false;
+    if (!output) return (struct wlr_box){0};
 
     struct wlr_box viewport;
     wlr_output_layout_get_box(server->output_layout, output, &viewport);
@@ -339,6 +330,21 @@ bool group_fit(struct planar_group *group) {
         }
         break;
     }
+    return viewport;
+}
+
+bool group_fit(struct planar_group *group) {
+    struct planar_toplevel *target = group_focus_target(group);
+    if (!target) return false;
+
+    struct planar_server *server = group->server;
+    if (wlr_seat_keyboard_has_grab(server->seat)) return false;
+
+    struct wlr_box bounds;
+    if (!group_get_bounds(group, &bounds)) return false;
+
+    struct wlr_box viewport = group_viewport(server);
+    if (wlr_box_empty(&viewport)) return false;
 
     struct planar_workspace *ws = target->workspace;
     if (ws != server->active_workspace && !switch_to_workspace(server, ws->index)) {
@@ -361,21 +367,50 @@ bool group_fit(struct planar_group *group) {
     return true;
 }
 
-bool group_cycle(struct planar_server *server, bool backwards) {
+bool group_focus_direction(struct planar_server *server, int dx, int dy) {
+    struct planar_workspace *ws = server->active_workspace;
     struct planar_toplevel *focused = find_toplevel_by_surface(server,
         server->seat->keyboard_state.focused_surface);
-    struct wl_list *head = &server->groups;
-    struct wl_list *start = focused && focused->group ? &focused->group->link : head;
-    struct wl_list *link = start;
-    // Groups are inserted at the head, so prev walks in creation order.
-    do {
-        link = backwards ? link->next : link->prev;
-        if (link == head) continue;
-        struct planar_group *group = wl_container_of(link, group, link);
-        struct planar_toplevel *anchor = group_get_anchor(group);
-        if (anchor && anchor->workspace == server->active_workspace && group_fit(group)) {
-            return true;
+    struct wlr_box origin = {0};
+    double x, y;
+    if (focused && focused->workspace == ws) {
+        if (focused->group) {
+            group_get_bounds(focused->group, &origin);
+        } else {
+            toplevel_expand_bounds(focused, &origin);
         }
-    } while (link != start);
-    return false;
+        if (wlr_box_empty(&origin)) return false;
+        x = origin.x + origin.width / 2.0;
+        y = origin.y + origin.height / 2.0;
+    } else {
+        origin = group_viewport(server);
+        if (wlr_box_empty(&origin)) return false;
+        x = (origin.x + origin.width / 2.0 - ws->global_offset.x) / ws->scale;
+        y = (origin.y + origin.height / 2.0 - ws->global_offset.y) / ws->scale;
+    }
+
+    struct planar_group *group, *best = NULL;
+    double best_score = INFINITY;
+    wl_list_for_each(group, &server->groups, link) {
+        struct planar_toplevel *anchor = group_get_anchor(group);
+        if (!anchor || anchor->workspace != ws) continue;
+
+        struct wlr_box bounds;
+        if (!group_get_bounds(group, &bounds)) continue;
+        double vx = bounds.x + bounds.width / 2.0 - x;
+        double vy = bounds.y + bounds.height / 2.0 - y;
+        double forward = vx * dx + vy * dy;
+        double sideways = fabs(vx * dy - vy * dx);
+        // Stay within 45 degrees of the requested axis and favor alignment.
+        if (forward <= 0 || sideways > forward) continue;
+        double score = forward + 2 * sideways;
+        if (score < best_score || (score == best_score &&
+                strcmp(group->group_id, best->group_id) < 0)) {
+            best = group;
+            best_score = score;
+        }
+    }
+
+    // Consume the shortcut at the edge without wrapping or moving the view.
+    return !best || group_fit(best);
 }

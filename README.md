@@ -11,10 +11,14 @@ Use `planarctl group fit` to center the focused group on the output under the
 pointer. Planar adjusts the zoom within your configured limits and leaves a
 margin when space allows.
 
-`planarctl group next` and `planarctl group prev` cycle in creation order on
-the current workspace, skipping groups with no mapped windows. Each jump
-focuses the most recently focused member. Use `planarctl get groups` to find
-an ID and `planarctl group fit <id>` to jump directly across workspaces.
+`planarctl group focus right` jumps to a group to the right on this workspace.
+Use `left`, `up` and `down` for the other directions. Navigation starts at the
+center of the focused group, the focused window if ungrouped, or the viewport
+if neither has focus. It considers group centers within 45° of the direction,
+favoring nearby, aligned groups. At the edge the view stays put.
+
+Each jump focuses the most recently focused member. Use `planarctl get groups`
+to find an ID and `planarctl group fit <id>` to jump directly across workspaces.
 
 Example bindings for your TOML config
 
@@ -22,8 +26,10 @@ Example bindings for your TOML config
 [keybinds]
 "Super+g" = "@group_selection"
 "Super+f" = "@group fit"
-"Super+bracketright" = "@group next"
-"Super+bracketleft" = "@group prev"
+"Super+Right" = "@group focus right"
+"Super+Left" = "@group focus left"
+"Super+Up" = "@group focus up"
+"Super+Down" = "@group focus down"
 ```
 
 ## Nix

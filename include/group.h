@@ -48,6 +48,6 @@ bool group_get_bounds(struct planar_group *group, struct wlr_box *bounds);
 bool group_tile(struct planar_group *group, struct planar_toplevel *origin);
 
 bool group_fit(struct planar_group *group);
-bool group_cycle(struct planar_server *server, bool backwards);
+bool group_focus_direction(struct planar_server *server, int dx, int dy);
 
 #endif // PLANAR_GROUP_H
